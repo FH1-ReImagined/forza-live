@@ -362,10 +362,11 @@ class GiftTest(Base):
         self.assertEqual(self.gifts(), [])
         self.race(place=2)          # the third podium: 3 finished
         self.assertEqual(self.gifts(), [("credits", ob.GIFT_CREDITS)])
-        note, = notifications.pending(A_XUID)
+        with mock.patch("time.time", return_value=WED):   # the week the races were in
+            note, = notifications.pending(A_XUID)
         self.assertEqual((note["type"], note["params"]["Amount"]),
                          (notifications.GIFT_CREDITS, ob.GIFT_CREDITS))
-        with mock.patch("time.time", return_value=WED):   # the week the races were in
+        with mock.patch("time.time", return_value=WED):
             status, ctype, body, extra = ob.handle(None, "GET", "/challenges/progress", {}, b"",
                                                    lambda *a: A_XUID)
         doc = json.loads(body)
