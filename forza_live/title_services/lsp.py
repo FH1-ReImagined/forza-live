@@ -101,6 +101,7 @@ DUMP = False
 # for them a round length (minutes) ends each round on a timer, and the players waiting in
 # the lobby load in with everyone at the next round (docs/online_vision.md).
 WORLD_ROUND_MINUTES = 0.0
+WORLD_FREE_ROAM_RIVALS = 0
 
 # The playlists "Find Game" offers. Hopper ids are Turn 10's: the game keeps per-hopper
 # options in its database (HopperRaces) and media/gametunablesettings
@@ -233,6 +234,8 @@ def add_arguments(parser):
                              "with no start) does: enforce keeps it unranked, log (the "
                              "default) only logs and counts it, off skips the check "
                              "(score_token.py)")
+    parser.add_argument("--world-free-roam-rivals", type=int, choices=range(3), default=0,
+                        help="number of shared CPU rivals in Horizon World free roam (default 0)")
     parser.add_argument("--world-round-minutes", type=float, default=WORLD_ROUND_MINUTES,
                         help="length of a Horizon World round in minutes (default "
                              "%(default)s: endless). Only for clients with world_drop_in off, "
@@ -241,11 +244,12 @@ def add_arguments(parser):
 
 
 def configure(args):
-    global DATA_DIR, DUMP, WORLD_ROUND_MINUTES
+    global DATA_DIR, DUMP, WORLD_ROUND_MINUTES, WORLD_FREE_ROAM_RIVALS
     DATA_DIR = args.data_dir
     DUMP = args.dump_requests
     auth.configure(args)
     WORLD_ROUND_MINUTES = max(0.0, args.world_round_minutes)
+    WORLD_FREE_ROAM_RIVALS = args.world_free_roam_rivals
     scores.TIME_TRIALS_ENABLED = args.time_trials
     scores.ENFORCE_TRAP_LIMITS = args.trap_limits and not args.no_trap_limits
     TEST_NOTIFICATIONS["on"] = args.test_notifications
@@ -645,7 +649,7 @@ RACES_CAR_CLASS = 255
 
 
 GAME_OPTIONS_XML = """<GameOptions GameTypePreset="{preset}"{filter} TrackId="{track}" UseTraffic="false"
-    CollisionMode="Default" MaxPlayers="{players}" MaxAIPlayers="0" NumPlayerBuckets="1"
+    CollisionMode="Default" MaxPlayers="{players}" MaxAIPlayers="{rivals}" NumPlayerBuckets="1"
     NumTeams="0" HorizonTimeOfDayIsRandom="true" HorizonTimeOfDay="Invalid"
     PauseTimeOfDay="false" MinRecommendedCarClass="{car_class}" MaxRecommendedCarClass="{car_class}">
   <Buckets>
@@ -708,6 +712,7 @@ def default_round_xml(hopper, round_num):
         end, time_attr = "Time", ' Time="%d"' % round(WORLD_ROUND_MINUTES * 60)
     return GAME_OPTIONS_XML.format(
         preset=preset, track=track, laps=max(laps, 1), players=players,
+        rivals=WORLD_FREE_ROAM_RIVALS if hopper == WORLD_HOPPER and preset == 7 else 0,
         car_class=ANY_CAR_CLASS if hopper in WORLD_HOPPERS else RACES_CAR_CLASS,
         # the custom game's Free Roam preset sets it (GameOptionPresets.xml)
         filter=' GameTypeFilterType="FreeRoam"' if preset == 7 else "",
