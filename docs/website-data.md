@@ -1,6 +1,6 @@
 # Forza Live data for a website
 
-What the server publishes as public, read-only JSON and images on its HTTP port, for a community website to show: leaderboards, the daily and weekly challenges, the map, community photos and designs, shader lists, and the list of servers. Running the server is in the [hosting guide](hosting.md); moderation of photos and designs is in [operating](operating.md#community-photos-and-designs).
+What the server publishes as public, read-only JSON and images on its HTTP port, for a community website to show: leaderboards, the daily and weekly challenges, the map, community photos and designs, how many players are online, shader lists, and the list of servers. Running the server is in the [hosting guide](hosting.md); moderation of photos and designs is in [operating](operating.md#community-photos-and-designs).
 
 ## Leaderboards
 
@@ -57,7 +57,9 @@ signed in to this server: a title service call that carries its player's own key
 game before signed requests). A result from any other caller (a game before the friends key, or
 an XUID nobody signed in with here) is kept **unranked**: off the boards, for review, the
 player's best one per board. A caller that is refused, because its XUID has a key and the call
-does not carry it, leaves nothing at all. So is a
+does not carry it, leaves nothing at all. Nor does a game in a converted world (Forza Horizon 2's
+or Fast & Furious's map, whose room ends in `+fh2` or `+anthem`): its results are not Colorado's
+([title services](title_services.md#converted-worlds-rooms-forza_livecoreroomspy)). So is a
 Rivals time whose ghost fails the checks (`forza_live/competition/ghost.py`: sizes, chunks, the version, one
 car and the row's, the event's track when the server has the game's database, a lap time and
 records that match the score; the game gets a failure and carries on, and the player's previous
@@ -84,6 +86,14 @@ empty for games before it), and whether the caller was verified. Rows from befor
 as they were: they keep showing, and a rank-again or a new best of their player replaces them.
 The 1000 Club counts medals from signed-in players only, and keeps the same tags on each
 player's row.
+
+The first result a signed-in player gets on the boards (a speed trap, speed zone, event time or
+1000 Club medal) is noted in its record (`players/<XUID>.json`, `firstScore`); at each start the
+server notes it for the players whose rows are older than that (also unranked rows from games
+before signed requests; not too-fast ones or refused ghosts). The website accounts service
+(`accounts/`) links a website account only to a player with one, and counts its likes, votes
+and reports from then on: one speed trap uploaded to the server at any time is enough, playing in
+a lobby or a signed sign-in is not needed.
 
 What the game is told about its own best (`GetBestScores`, the personal best of
 `GetRivalAndPersonalBest`: it submits a time only when it beats this, FH1 #569) follows from
@@ -214,6 +224,11 @@ routes are on the HTTP port with the rest.
   `GET /community/img/<id>.png`. The website's `pages` workflow (its `tools/build_gallery.py`,
   `GALLERY_FEED_URL=http://your.host:21201`) copies them, re-encoded, into the
   site; a photo hidden or deleted here leaves the site at its next build.
+- The image and video files are [limited per address](configuration.md#the-photo-and-video-files)
+  as well as for the whole server (429 with `Retry-After`). A builder or web server on the
+  server's own machine or home network has no budget of its own. One at a public address has
+  an address's budget, sized for a whole build with an empty cache: it fetches what was
+  answered 429 at its next build, and can be listed in `FORZA_WEBSITE_ADDRESSES` to have none.
 - Published at once, unless `FORZA_COMMUNITY_HOLD=1` (new photos wait as `held` for the
   [screening worker](operating.md#automatic-screening) or the operator to release them).
   `FORZA_COMMUNITY_MAX_WIDTH` (default 1920) is the width a big shot's copy is halved down to.
@@ -229,6 +244,28 @@ routes are on the HTTP port with the rest.
   publishes nothing. `--readback_resolve=full` in the game gives the real photo.
 
 Moderating photos: [operating](operating.md#community-photos).
+
+## Community videos
+
+The game's movie uploads (replay clips) become community videos when the
+[video converter](../video/README.md) runs beside the server: it makes an MP4 (H.264 and AAC, at
+most 1280 px wide and 120 s, no metadata) and frames from each clip (one in each 2 s, at random
+instants; the poster is one of them), off the request path, in a container with no network. Every video is held until the
+[screening worker](operating.md#automatic-screening) or the operator releases it. Details and
+limits: [title services](title_services.md#community-videos-forza_livecontentvideospy).
+
+- Public: `GET /community/videos.json` (live videos, newest first, at most 200: id, gamertag,
+  the owner's player id, title, upload and approval times, length in seconds, size, width and
+  height, the MP4's and the poster's SHA-256 and URLs; no XUID), `GET /community/video/<id>.mp4`
+  (with byte ranges, which a browser's player needs) and `GET /community/video/<id>.jpg` (the
+  poster). The website's `tools/build_videos.py` copies them into the site, checked against
+  their SHA-256. The files have the photos' [limits per address](configuration.md#the-photo-and-video-files),
+  counted together with them.
+- Caps: 5 videos a day and 50 in all per player, 20 an hour and 20 waiting for the converter on
+  the server; the files have a disk budget of their own, `FORZA_VIDEOS_CAP_MB` (2048), apart
+  from `FORZA_DISK_CAP_MB`.
+- A player deletes their own video from the website's account page; the operator from the
+  [video routes](operating.md#community-videos).
 
 ## Community designs
 
@@ -251,6 +288,18 @@ the worker screens designs as well as photos.
   [the leaderboards](#leaderboards)); otherwise `car` is null.
 
 Moderating designs: [operating](operating.md#community-designs).
+
+## Players online
+
+`GET /community/online.json` says how many players are on the server now, for the website's home
+page: `{"version":1,"generated":<unix>,"players":<int>,"worlds":<int>,"racing":<int>}`, counts
+only (no gamertag, XUID, id or address). `players` are the games connected now (tunnelled ones
+too, probe registrations not), `worlds` the open public Horizon Worlds, `racing` the players in a
+race or match lobby or in a world whose event is running. The server counts from memory, at most
+every 5 s, and answers with `Cache-Control: public, max-age=15`, so pages can poll it; other
+methods (`HEAD` too) get 405, as the other community feeds. The website reads it same-origin,
+through its pass-through to the server. Details:
+[title services](title_services.md#players-online-forza_livecontentonlinepy).
 
 ## Servers
 

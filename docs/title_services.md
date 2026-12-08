@@ -72,6 +72,22 @@ be found (FH1 #517). Addresses can't do this job: behind a tunnel ([`configurati
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.
 
+**The sign-in's own XUID.** `Logon2` also carries the player's XUID in its body
+(`loginData.qwXuid`). The server checks the caller for `X-UserId` and writes that XUID's record
+only: a `Logon2` whose body names another XUID is refused (failure 5), so nobody signs in "as"
+a player from a call checked for someone else. A player's record (`players/<XUID>.json`) is
+made by a call signed by the XUID's own key; callers with no key on record (a game older than
+the keys, or anyone) make at most 30 new records an hour between them and are answered all the
+same, so made-up XUIDs cannot fill the records up to `FORZA_MAX_PLAYERS`. A record that exists is
+kept up as before.
+
+**Banned players.** A call whose `X-UserId` is on the operator's ban list
+(`DATA_DIR/banned_xuids.json`, `forza_live/core/bans.py`; [operating](operating.md#banning-a-player))
+fails before anything else is looked at, signed or not and whatever its method (reads too):
+failure 5 "banned from this server", the answer a call that is not the player's own gets. So
+does a `Logon2` whose `loginData.qwXuid` is banned, whatever its `X-UserId`. The game takes the
+failed sign-in as a Horizon server it cannot reach, as with any other failed `Logon2`.
+
 The call itself is `sub_82AABAC0(client, class, method, params, results member list,
 &results, ...)`; each service method has a small stub that passes its class and method
 names (`Logon2` calls it at `0x82ABC0A8` with class string `0x820E242C`, method
@@ -193,6 +209,12 @@ end anyway; `--world-round-minutes` serves `Type="Time" Time=` seconds for clien
 connect attempts); `GetSearchSettings` is answered per hopper. The game copies a
 playlist's search settings into its online game object when the playlist is picked
 (`+2016` min players to launch, `+2020`/`+2024` the intermission times).
+
+`--world-free-roam-rivals 2` adds two CPU rivals to the built-in Horizon World
+free-roam round. The default is 0. The game manages the rivals as shared CPU
+players in the session, so they occupy two of its player slots when both are
+present. This setting applies only to the built-in Horizon World round.
+A custom `hoppers/3.xml` still controls its own `MaxAIPlayers`.
 
 `GetGameOptions` returns `gameOptionsXml`: the round's options in the format of the game's
 own `media/gametunablesettings.zip` `DefaultRacesHopperOptions.xml` and
@@ -397,6 +419,94 @@ its XSession and a player who came in during a round (`player #16927 is 0.77.0.1
 `joined 1 player(s), 6/8`), but nothing that names who was missing; finding out why that
 game left them out needs the logs of both.
 
+### Converted worlds' rooms (`forza_live/core/rooms.py`)
+
+Players meet only the others in their room: the game's `live_room` setting (or `FORZA_ROOM`),
+sent in its HELLO; a Title Update 4 game adds `#TU4`, so the default room of a TU4 game is
+`#TU4`. The launcher can play Forza Horizon 2's and Fast & Furious's maps converted for FH1 (a
+"world", [FH1 #832](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/pull/832)) online,
+and gives a world a room of its own: the player's room plus `+fh2` or `+anthem`
+(`launcher/forza_launcher/fh2ffworld.py`, `world_room`). So the players in a world meet each
+other, and the server sees `+anthem#TU4`, `club+fh2#TU4` and so on. The game keeps the first 32
+**bytes** of the room (`kernel/identity.cpp`, `LiveRoom`), so the ending stays whole only when
+the launcher cuts the player's room in bytes as well. A room with letters that take more than one
+byte in UTF-8 (`é`, `ñ`, `ク`), cut to 32 letters, can be longer than 32 bytes and lose its
+ending in the game: the server then sees a Colorado room and keeps that world's results as
+Colorado's. `tests/core/test_rooms.py` has both cuts.
+
+A world is another map with other roads: the boards, the 1000 Club, the daily and weekly
+challenges and the co-op campaign are Colorado's. `rooms.world_key(room)` is `anthem`, `fh2` or
+None: only a room that **ends** in `+anthem` or `+fh2` (before `#TU4`), exactly as the launcher
+writes it, so the default room and the rooms players name are never caught. A room a player names
+`club+fh2` by hand is a world's room all the same: the server cannot tell it from the launcher's,
+and it is where the players of that world in the room `club` are.
+
+**Which world a call is from.** The title calls come over HTTP and name their player
+(`X-UserId`, signed); the room is the UDP session's. `ForzaLive.player_world(xuid)` looks at the
+player's live sessions (`rooms.world_of_sessions`):
+
+- a session in a world's room makes the call that world's, also when the player has another
+  session in Colorado (two games on one identity: the Colorado one loses its results while both
+  play; between two worlds, the session heard last);
+- the sessions that proved the XUID decide (the HELLO's signature or friends key), or any
+  session of an XUID with no key on record: anyone can say HELLO with another player's XUID, and
+  a session like that in a world's room must not take that player's Colorado results while the
+  player plays in Colorado;
+- when none of the player's sessions has proved the XUID, its unproven sessions in a world's
+  room decide (it fails closed): a game's HELLO is unproven for a while in which its title calls
+  already come (its first HELLO, signed before the WELCOME told it its challenge; a restored
+  session's first HELLO after a restart, signed with the old server's challenge; a HELLO the
+  signature budgets left unchecked), and a world's result must not reach Colorado's boards then.
+  A HELLO forged that way takes a player's Colorado results only while none of the player's own
+  sessions is proven (the 5 s before a game's second HELLO);
+- with no session at all, the player's world session that left (BYE, timed out) in the last 10
+  minutes (`rooms.LEFT_KEEP`) still counts, for a call that comes between a game's last datagram
+  and its next HELLO; the state file keeps it through a restart. A new session decides as soon
+  as it says HELLO. A room never changes within
+  a game's session (the game reads it once), so a player who moves between Colorado and a world
+  starts another game, which is another session.
+
+**What a world's call keeps: nothing of Colorado's.** `lsp.WORLD_ANSWERS` answers these calls
+as the server already answers a call it keeps nothing of, and does not run their handlers. The
+game takes each answer as done and does not send the call again:
+
+| Call | What it would keep | A world's answer |
+| --- | --- | --- |
+| `Scoreboard.SubmitScore`, `SubmitScoreEx` | event, Rivals, speed trap, speed zone rows (also unranked ones), the challenges' trap and zone steps, `firstScore` | success, a new `scoreId`, `uploadFiles` false: what a time that is not a best gets, or a banned player's. No ghost is asked for |
+| `Scoreboard.UploadFile` | a Rivals ghost | success with no results, as for a score the server never asked a ghost for |
+| `Scoreboard.NotifyRival` | the rival's "beat your time" message | success |
+| `Challenge.ChallengeCompleted` | a 1000 Club medal, the challenges' medal step, `firstScore` | success (it has no results) |
+| `User.WriteRaceStats`, `WriteRaceStatsEx` | the race stats in `players/<XUID>.json`, the challenges' race step, the co-op ledger's report and winnings | success (no results) |
+| `OnlineProfile.UpdateAll` | the profile: online XP (Race Central's ONLINE XP board, `GetRows` type 4), levels, credits, online races | success (no results) |
+
+And inside calls that stay:
+
+- `Hopper.GetGameOptions`: a Co-op Festival campaign round in a world is served as before, but
+  the co-op ledger does not open it (`world.Worlds.next_round`, `ledger_round`), so it has no
+  result for the launcher; `/event` there says so in the host's notice;
+- `Scoreboard.GetBestScores`, and `GetRows` for a speed zone's HUD board (type 2, view 5, which
+  the game fetches as the car enters the zone): answered, but a world's race or zone start is no
+  score token;
+- the challenges (`objectives.step`, where every step goes) take no step from a world's call, so
+  a world's photo is published as a community photo but is not a photo step; `firstScore`
+  (`scores.scored`) is not set from one;
+- Xbox LIVE stats (UDP, `server.py` `on_stats`): a write from a world's game is dropped (no
+  rating, and no co-op ledger check), reads are answered.
+
+The server logs it once per session and kind: `world: <XUID> in room '+anthem#TU4' (Fast &
+Furious's world): not kept, as Colorado's: scores (first: Scoreboard.SubmitScoreEx; told once per
+session)`. The kinds: scores, ghosts, rival messages, 1000 Club medals, race stats, online profile
+(online XP), challenge progress, co-op campaign results, Xbox LIVE stats.
+
+What stays as it is in a world: signing in (`Logon2`, the player's record), presence, friends,
+chat and clubs, matchmaking in the room, the session's own play (the Horizon World and its
+events, Playground Games, head-to-head), reads of the boards, photos, designs and videos, the
+Auction House and gifts, community events (their attendance counts in the session the organizer
+names). The Horizon World's events and the head-to-head destinations are still Colorado's tracks
+and landmarks: the server sends them to a world as it does in Colorado. `tests/title_services/test_converted_worlds.py` checks each call from a world against the
+whole data folder and the stores in memory, and the same call from Colorado; `tests/core/test_rooms.py`
+the rooms and the lookup.
+
 ### XP and credits
 
 The game computes the rewards itself at the end of an online race ("XP REWARDS": finished
@@ -500,7 +610,9 @@ callers:
 A row is `{position, rank, user (UserData), score, submittedTime, carId, carClassId,
 carPerformanceIndex, 6 assist flags, ghostFileId (-1 none), clanData, bounty}`.
 
-The server keeps each player's best score per board in `DATA_DIR/scoreboards.json`. A
+The server keeps each player's best score per board in `DATA_DIR/scoreboards.json`, and what
+changed since that file was last written in `scoreboards.journal` beside it
+([scores on disk](operating.md#scores-on-disk)). A
 board is the score type, `gameScoreboardId` and `isServerTimeTrial`: the ids of different
 types overlap (board 230 is the Rt. 29 speed trap and the event with Id 230), so they are
 kept apart (before 2026-10-15 boards were keyed by id alone; an old store is split by each
@@ -922,7 +1034,7 @@ with the player's own key (`X-Forza-Auth`), at most 60 started an hour on the wh
 one unfinished per player; an older game's big shot fails as before. Once it has arrived it is
 handed to `forza_live/content/community.py` and forgotten: big shots are not kept as private files.
 `forza_live/content/community.py` publishes it when the upload was signed (its Create and the call that
-completed it), the player is not banned (`DATA_DIR/banned_xuids.json`) and has a gamertag, the
+completed it), the player is not banned (`DATA_DIR/banned_xuids.json`, a ban from the whole server) and has a gamertag, the
 caps allow it (10 a day and 200 in all per player, 60 an hour on the server) and the picture
 reads as a BMP of 640x360 to 7680x4320 (aspect at most 3:1). The published copy is made by the
 server with the standard library: the BMP halved down to at most 1920 pixels wide
@@ -948,7 +1060,7 @@ the player does, from the website's account page ([owner routes](#a-players-own-
 | Route | |
 | --- | --- |
 | `GET /community/gallery.json` | `{"version":1,"generated":<unix>,"photos":[{"id","gamertag","owner","title","takenAt","approvedAt","w","h","sha256","image"}]}`: live photos, newest first, at most 500. `owner` is the photo owner's player id, the same opaque id the [leaderboards](website-data.md#leaderboards) publish (a hash of the XUID with the server's secret salt, 12 hex digits), so the website can show a player's photos and designs together; never the XUID. Built again only when a photo or the ban list changes; `ETag` (an `If-None-Match` gets 304), `Cache-Control: public, max-age=60`. The website's `tools/build_gallery.py` reads it |
-| `GET /community/img/<id>.png` | a live photo (`.jpg` for a JPEG), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, `ETag`, `Cache-Control: public, max-age=86400`; at most 600 image requests a minute (then 429) |
+| `GET /community/img/<id>.png` | a live photo (`.jpg` for a JPEG), `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, `ETag`, `Cache-Control: public, max-age=86400`; at most 600 image requests a minute (then 429), and each address within [its own budget](configuration.md#the-photo-and-video-files) for the photos and videos together (429 with `Retry-After`); sent 256 KiB at a time |
 | `/admin/photos...` | the operator's ([operating](operating.md#community-photos)) |
 
 Files: `DATA_DIR/community.json` (forza_live.core.durable) and `DATA_DIR/community/<id>.png`, in the disk
@@ -957,6 +1069,51 @@ shot with `--readback_resolve=full` became a live 1920x1080 PNG in the feed, ser
 headers above, and the website's `build_gallery.py` published it from the feed; with the default
 readback the server logged the failed capture and published nothing; the game said the upload
 succeeded both times.
+
+### Community videos (`forza_live/content/videos.py`)
+
+The game's movie upload goes through the same large-file upload as the Big Shot:
+`LargeFileUpload.Create` (payloadSize the clip's size, overwriteOldest false, userFileName
+`Forza<digits>`, no extension), then the clip in 256 KiB `UploadContent` chunks. Seen on the
+public server from the TU4 game (November 2026): a 387,095-byte ASF file, 15.3 s, VC-1 Advanced
+(`WVC1`) 640x360 and WMA 2 at 48 kHz stereo, 128 kbit/s; the ASF Content Description's title is
+the game's own ("<car> on <route>"), its author the driver's gamertag, and extended tags name the
+environment, the track, the car's make and model ("Forza/TrackId" and so on). Its picture was four
+black frames: the recompiled game records the race's sound but no picture yet.
+
+`photos.py` hands the finished upload to `videos.upload_finished`, which has it forgotten
+afterwards: a clip is never kept as one of the player's files, whatever its size. a file that starts with the ASF Header Object's GUID (or is named `.wmv`
+or `.asf`) is a clip, anything else goes to `community.py`. A clip is refused, and the game's
+upload still succeeds, when it was not signed by the player's key, the player is banned or has no
+gamertag, the caps say no (5 a day and 50 in all per player, 20 an hour and 20 waiting on the
+server), or its ASF header (read with the standard library: File Properties, Stream
+Properties, Content Description) has no video stream or two, more than 4 streams, a broadcast
+flag, a picture smaller than 96x64 or larger than 1920x1088, less than 1 s or more than 120 s,
+or more than 32 MiB in all, or when the videos' own disk budget (`FORZA_VIDEOS_CAP_MB`) is full. Otherwise it is copied to `DATA_DIR/videos/incoming/<id>.wmv` with a job beside it,
+for the [video converter](../video/README.md) (the job carries a random seed that places the
+screened instants, never published), and the video is `converting`. The converter's result
+(`DATA_DIR/videos/converted/<id>/`) is read as untrusted (no links followed, plain files of
+bounded sizes, nothing that blocks) and checked: exactly one frame for each 2 s of video (8 to
+60), the MP4's top-level boxes, the frames rewritten by community.py's JPEG cleaner, the poster
+taken from them (the result names which), the sizes and the budget. The video is then `held`,
+always, for the screening worker or the operator. A clip the converter has not
+answered within a day is dropped.
+
+A video has a random 12-character base32 id, the gamertag the player had, the clip's title
+(cleaned), `takenAt`, `approvedAt` (its first time in the feed), its length, size, width and
+height, and the SHA-256 of the MP4, of the poster and of the clip. It is `converting`, `held`,
+`live` or `hidden`; a banned player's videos are served to nobody. The same clip from the same
+player again is the same video; a clip the operator deleted is not published again.
+
+| Route | |
+| --- | --- |
+| `GET /community/videos.json` | `{"version":1,"generated":<unix>,"videos":[{"id","gamertag","owner","title","takenAt","approvedAt","seconds","w","h","size","sha256","video","poster","posterSha256"}]}`: live videos, newest first, at most 200; `owner` is the player id the leaderboards publish. `ETag`, `Cache-Control: public, max-age=60`. The website's `tools/build_videos.py` reads it |
+| `GET /community/video/<id>.mp4` | a live video: `Accept-Ranges: bytes`, one `Range` answered with 206 and `Content-Range` (`If-Range` honoured; an unsatisfiable one 416), `nosniff`, `Content-Security-Policy: default-src 'none'`, `ETag`, cached a day |
+| `GET /community/video/<id>.jpg` | its poster; with the MP4, at most 600 media requests a minute (then 429), and each address within [its own budget](configuration.md#the-photo-and-video-files) for the photos and videos together (429 with `Retry-After`). Both are sent 256 KiB at a time, a range too, and a reader that takes no piece within 60 s is dropped |
+| `/admin/videos...` | the operator's ([operating](operating.md#community-videos)) |
+
+Files: `DATA_DIR/videos.json` and `DATA_DIR/videos/` (`public/<id>.mp4` and `.jpg`,
+`frames/<id>-<n>.jpg`, `incoming/`, `converted/`), in the disk quota.
 
 ### The design storefront (`forza_live/content/designs.py`)
 
@@ -984,7 +1141,8 @@ player's own key; an unsigned call, or one with a raw friends key, gets failure 
 lists and searches are open. 25 files per player and kind, 10 uploads a day per player, 120 an
 hour on the whole server, a payload with its kind's magic of at most 1 MiB, a `cxds` preview of
 at most 153,600 bytes, and nothing from an XUID in `DATA_DIR/banned_xuids.json` (a JSON list of
-hex XUIDs, read again when it changes; a banned player's files are listed to nobody else).
+hex XUIDs, read again when it changes: a ban from the whole server, whose every call fails; its
+files are listed to nobody).
 Everything is free (Price 0, Quantity -1, whatever the player chose). One download count and
 one rating per player, never the owner's, only from proven callers; three distinct reporters
 hide a file at once. Each file has a six-character share code: typed into a search's gamertag
@@ -1040,22 +1198,34 @@ references into the game's compressed string tables, so without that file `car` 
 | `GET /community/design-img/<id>.png` | the preview of a design in the feed, `X-Content-Type-Options: nosniff`, `Content-Security-Policy: default-src 'none'`, `ETag`, `Cache-Control: public, max-age=86400`; at most 600 design image requests a minute (then 429) |
 | `/admin/designs...` | the operator's and the screening worker's ([operating](operating.md#community-designs)), with the community photos' rules |
 
+### Players online (`forza_live/content/online.py`)
+
+How many players are online now, for the website's home page. Counts only, from the server's
+memory (the same lobby view as the Discord status message and the operator panel), made again at
+most every 5 s whoever asks; no disk access.
+
+| Route | |
+| --- | --- |
+| `GET /community/online.json` | `{"version":1,"generated":<unix>,"players":<int>,"worlds":<int>,"racing":<int>}`. `players`: the games connected now, through a tunnel or not, without probe registrations (room `probe`, `tools/server_probe.py`); the server runs no players of its own and the game's CPU drivers are never connections. `worlds`: the open public Horizon Worlds (each session of the Horizon World playlist once, a world whose host left kept by its members; Co-op Festival worlds are friends only and not counted). `racing`: the players in a Races or Playground Games lobby, a custom game other than Free Roam (public or private) or a world whose event round is running, each player once however many of those sessions it is in; never more than `players`. The request log skips its answers (it is polled), not its errors. Never a gamertag, XUID, player id, session id or address. `Cache-Control: public, max-age=15`, `X-Content-Type-Options: nosniff`; other methods (`HEAD` too) get 405, as the other community feeds |
+
 ### A player's own items (`forza_live/content/owners.py`)
 
 The website accounts service ([`accounts/`](../accounts/README.md)) lets a signed-in player whose
-account is linked to their game delete their own community photos and designs. It asks this
+account is linked to their game delete their own community photos, videos and designs. It asks this
 server, which checks again:
 
 | Route | |
 | --- | --- |
 | `POST /owner/photos/<id>/delete` | body `{"owner": "<the photo owner's XUID, 16 hex digits>"}`: the photo is dropped as the operator's delete drops it, but its picture may be published again (it is the player's own) |
+| `POST /owner/videos/<id>/delete` | the same for a video: its files go; the clip may be published again (it is the player's own) |
 | `POST /owner/designs/<id>/delete` | the same for a design (its public id): it goes from the storefront too, as the game's own RemoveFile takes it |
 
 Both need the `X-Owner-Token` header to be `FORZA_OWNER_TOKEN` (a token of its own, not the admin
 token; without it set the routes answer 404), and refuse any request that came through the
 tunnel or a reverse proxy (as the photo moderation routes do) or has an `Origin` header (403).
-An item that is not the named owner's answers 404, as one that does not exist. The token can do
-nothing else. Answers: 200 `{"deleted": "<id>"}`, 400 a bad body, 403, 404, 405 not a POST.
+An item that is not the named owner's answers 404, as one that does not exist. A banned owner's
+items are not deleted (403): they stay, hidden, for the operator. The token can do nothing else.
+Answers: 200 `{"deleted": "<id>"}`, 400 a bad body, 403, 404, 405 not a POST.
 
 ### Notifications (Message Center) (`forza_live/social/notifications.py`)
 
@@ -1107,7 +1277,9 @@ to `0x82A93090`, so their layouts can be read from the image without a running g
 
 Reading a message calls `Notifications.MarkRead(id)`, X DELETE and a collected gift
 `Clear(id)`; the server keeps the read flag and drops cleared ones
-(`DATA_DIR/notifications.json`, per recipient, 30 days).
+(`DATA_DIR/notifications.json`, per recipient, 30 days; then they expire and are dropped too).
+Each change is a line of `notifications.journal` before the answer, and the file is written
+whole by a thread ([operating](operating.md#notifications-on-disk)).
 
 **What sends them.** `Scoreboard.NotifyRival` (a player beat their rival's time): RIVAL
 CHALLENGE to the rival, from the player's best on that board. `Gifting.SendCarGift`: NEW

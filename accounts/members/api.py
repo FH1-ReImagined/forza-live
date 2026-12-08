@@ -58,9 +58,9 @@ class EventOut(Strict):
 
 class LinkOut(Strict):
     """The linked game: active; frozen (the XUID is bound to another key now, so the operator
-    checks it); waiting (the game server forgot the key after a long time away, and its next
-    sign-in brings it back); or banned. Its gamertag, never its XUID. counted: the key's likes
-    are in the public totals (members.game.counted: some days after its first signed sign-in)."""
+    checks it); waiting (the game server has no key for the XUID, and its next sign-in brings it
+    back); or banned. Its gamertag, never its XUID. counted: the key's likes
+    are in the public totals (members.game.counted: a result on the boards, no wait by default)."""
     state: Literal["active", "frozen", "waiting", "banned"]
     gamertag: str
     since: date
@@ -166,5 +166,7 @@ def delete_account(request, body: DeleteIn):
         link = GameLink.objects.filter(user=user).first()
         if link is not None:
             Like.objects.filter(xuid=link.xuid).delete()  # the linked key's likes go too
+            from members import hub
+            hub.take_down_all(link.xuid)  # and its mods and texture packs
         user.delete()  # identities, email stand-in, sessions, link and audit go with it (CASCADE)
     return {"ok": True, "deleted": True}

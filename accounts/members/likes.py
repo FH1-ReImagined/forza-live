@@ -1,9 +1,10 @@
-"""Likes, and the player's own photos and designs (community accounts design, sections 4.1-4.3).
+"""Likes, and the player's own photos, videos and designs (community accounts design, sections
+4.1-4.3).
 
-  POST /api/likes                {"kind": "photo"|"design", "item": "<id>", "on": true|false}
+  POST /api/likes                {"kind": "photo"|"video"|"design", "item": "<id>", "on": true|false}
   GET  /api/likes/mine?kind=     the items this key liked, and its own public ones
   GET  /api/likes/counts?kind=   anyone: the public totals, {"counts": {"<id>": n}}
-  GET  /api/me/items             the key's photos and designs, public or not, with their state
+  GET  /api/me/items             the key's photos, videos and designs, public or not, with their state
   POST /api/me/items/delete      {"kind", "id"}: needs a sign-in in the past 10 minutes
 
 Everything but the totals needs a signed-in account linked to its game, with the link usable:
@@ -13,8 +14,9 @@ that moved gains nothing. Only items in the public feeds can be liked (members.i
 the key's own.
 
 A like counts in the public totals when the key that gave it counts (members.game.counted):
-its link active and pinned, its account not suspended, not banned, and its first signed sign-in on the game server
-LIKES_AFTER_HOURS old with signed sign-ins on LIKES_SIGNED_DAYS days. Who liked what is never
+its link active and pinned, its account not suspended, not banned, and a result on the boards
+of the game server at any time, before this rule too (a speed trap is enough). LIKES_AFTER_HOURS and
+LIKES_SIGNED_DAYS can add a wait (none by default). Who liked what is never
 shown. The totals are counted again at most every LIKE_COUNTS_SECONDS in each worker; the
 website's builder copies them into the pages, and signed-in visitors' pages ask for them live.
 
@@ -46,7 +48,9 @@ from members.models import AuditEvent, GameLink, Like
 
 log = logging.getLogger("members")
 
-Kind = Literal["photo", "design"]
+Kind = Literal["photo", "design", "video", "mod", "pack"]  # mods and texture packs: members.hub
+ItemKind = Literal["photo", "design", "video"]
+HUB_KINDS = ("mod", "pack")
 State = Literal["live", "pending", "held", "hidden"]
 COUNTS_MAX_AGE = 30  # Cache-Control of the public totals
 
@@ -76,7 +80,7 @@ class MineOut(Strict):
 
 
 class ItemOut(Strict):
-    kind: Kind
+    kind: ItemKind
     id: str
     title: str
     state: State
@@ -91,7 +95,7 @@ class ItemsOut(Strict):
 
 
 class ItemIn(Strict):
-    kind: Kind
+    kind: ItemKind
     id: str = Field(pattern=items.ITEM_ID)
 
 
@@ -101,6 +105,10 @@ class DeletedOut(Strict):
 
 
 # ---- The link, and the totals ----
+
+KEY_FORGOTTEN = ("The Public server no longer knows your game's key: play on it again (drive through any speed trap "
+                 "camera), then try again.")
+
 
 def usable_link(user):
     """The account's link when its key may like and manage its items, else Refused."""
@@ -114,20 +122,35 @@ def usable_link(user):
     if link.state == GameLink.FROZEN or (pub is not None and not links.pinned(link, pub)):
         raise Refused(409, "this link needs the operator")
     if pub is None:
-        raise Refused(409, "play online first")  # the game server forgot the key: it waits
+        raise Refused(409, "play online first", message=KEY_FORGOTTEN)  # the game server forgot the key: it waits
     if game.banned(xuid):
         raise Refused(403, "not available")
     return link
 
 
+def find(kind, item_id):
+    """The photo, video, design, mod or texture pack (members.items.Item), or None."""
+    from members import hub
+    return hub.find(kind, item_id) if kind in HUB_KINDS else items.find(kind, item_id)
+
+
+def table(kind):
+    """A lookup of the items of a kind that may be counted: get(item id) -> Item or None."""
+    from members import hub
+    if kind in HUB_KINDS:
+        return hub.live_items(kind).get
+    index = items.index().items
+    return lambda item: index.get((kind, item))
+
+
 def counts_of(kind, now=None):
     """{item id: likes that count} of the public items of a kind."""
-    index = items.index()
+    lookup = table(kind)
     # A suspended account's key (members.moderation) is left out.
     pins = dict(GameLink.objects.filter(state=GameLink.ACTIVE, user__is_active=True).values_list("xuid", "pub"))
     keys, totals = {}, Counter()
     for xuid, item in Like.objects.filter(kind=kind).values_list("xuid", "item").iterator(chunk_size=10000):
-        found = index.items.get((kind, item))
+        found = lookup(item)
         if found is None or not found.public or found.owner == xuid:
             continue
         ok = keys.get(xuid)
@@ -182,7 +205,7 @@ def like_counts(request, kind: Kind):
 def like(request, body: LikeIn):
     user = request.auth
     link = usable_link(user)
-    found = items.find(body.kind, body.item)
+    found = find(body.kind, body.item)
     if body.on:
         if found is None or not found.public:
             raise Refused(404, "not found")
@@ -205,7 +228,11 @@ def like(request, body: LikeIn):
 def likes_mine(request, kind: Kind):
     link = usable_link(request.auth)
     liked = sorted(Like.objects.filter(xuid=link.xuid, kind=kind).values_list("item", flat=True))
-    own = [i.id for i in items.index().by_owner.get(link.xuid, []) if i.kind == kind and i.public]
+    if kind in HUB_KINDS:
+        from members import hub
+        own = sorted(hub.owned(link.xuid, kind))
+    else:
+        own = [i.id for i in items.index().by_owner.get(link.xuid, []) if i.kind == kind and i.public]
     return {"kind": kind, "liked": liked, "own": own, "counted": counted(link)}
 
 
@@ -225,7 +252,8 @@ def my_items(request):
 def owner_delete(kind, item_id, xuid_hex):
     """The game server's owner-only delete route: its HTTP status, or None when it could not be
     reached. Straight to FORZA_GAME_URL: no proxy from the environment, no redirect."""
-    path = "/owner/%s/%s/delete" % ("photos" if kind == items.PHOTO else "designs", item_id)
+    path = "/owner/%s/%s/delete" % ({items.PHOTO: "photos", items.VIDEO: "videos"}.get(kind, "designs"),
+                                    item_id)
     req = urllib.request.Request(settings.GAME_URL + path, method="POST",
                                  data=json.dumps({"owner": xuid_hex}).encode(),
                                  headers={"Content-Type": "application/json", "X-Owner-Token": settings.OWNER_TOKEN})

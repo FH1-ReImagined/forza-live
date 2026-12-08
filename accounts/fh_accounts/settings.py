@@ -11,6 +11,7 @@ game server's own code (forza_live.core.auth), imported from the repository (or 
 import atexit
 import ipaddress
 import os
+import re
 import secrets
 import shutil
 import sys
@@ -93,6 +94,7 @@ MIDDLEWARE = [
     "django.middleware.csrf.CsrfViewMiddleware",
     "django.contrib.auth.middleware.AuthenticationMiddleware",
     "members.middleware.SessionLifetime",
+    "members.middleware.KnownBrowser",
     "django.contrib.messages.middleware.MessageMiddleware",
     "django.middleware.clickjacking.XFrameOptionsMiddleware",
     "allauth.account.middleware.AccountMiddleware",
@@ -136,8 +138,11 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 EMAIL_PEPPER_FILE = Path(env("FORZA_EMAIL_PEPPER_FILE", str(DATA_DIR / "email_pepper.bin")))
 BACKUP_DIR = Path(env("FORZA_ACCOUNTS_BACKUPS", str(DATA_DIR / "backups")))
 
-# allauth's rate limits live in the cache: in the database, so every worker shares them.
-CACHES = {"default": {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "cache"}}
+# allauth's rate limits live in the cache: in the database, so every worker shares them. Django's
+# own cap of 300 rows would not hold them: above it every write deletes a third of the rows, lowest
+# keys first, and the counters start again. Expired rows go nightly (members' nightly command).
+CACHES = {"default": {"BACKEND": "django.core.cache.backends.db.DatabaseCache", "LOCATION": "cache",
+                      "OPTIONS": {"MAX_ENTRIES": 200000}}}
 
 # ---- Sessions and cookies ----
 
@@ -217,9 +222,16 @@ LINKS_DAILY = int(env("FORZA_ACCOUNTS_LINKS_DAILY", "200"))
 ACCOUNT_RATE_LIMITS = {
     "signin_start": "20/h/ip",                       # Discord and GitHub sign-in starts
     "new_account": "5/d/ip,1000/d/key",              # new accounts, per IP and (key "all") in all
-    "request_login_code": "5/h/ip,3/h/key,5/d/key",  # code mails: per IP and per address
+    # Code mails: per IP and per mailbox (members.identity.mailbox_key: one for every spelling).
+    "request_login_code": "5/h/ip,20/d/ip,3/h/key,5/d/key",
+    # The same for a browser that signed in with the address before (members.views.KNOWN_COOKIE):
+    # a budget of its own, which nobody else's requests for that address can use up.
+    "request_login_code_known": "5/h/ip,20/d/ip,3/h/key,5/d/key",
     "code_failed": "20/h/ip",                        # wrong codes, per IP (5 tries per code besides)
     "login_code_mail_all": "%d/d/key" % EMAIL_DAILY,  # code mails in all, then email sign-in pauses
+    # Of those, the mails to addresses that never finished a sign-in (new accounts too): half, so
+    # the other half is always left for accounts that have signed in before.
+    "login_code_mail_new": "%d/d/key" % max(1, EMAIL_DAILY // 2),
     # The game link (members.links). "key" is the XUID, the account, or "all".
     "game_call": "600/h/key",          # signed launcher calls per XUID (polling included)
     "link_start": "5/h/key",           # link requests per XUID
@@ -230,6 +242,9 @@ ACCOUNT_RATE_LIMITS = {
     # Likes and the player's own items (members.likes). "key" is the account.
     "like": "120/h/key,500/d/key",     # likes given or taken back
     "item_delete": "20/d/key",         # photos and designs deleted from the account page
+    # The hub (members.hub). "key" is the account.
+    "hub_upload": "5/d/key,20/d/ip",   # new mods and packs
+    "hub_report": "20/d/key",          # reports
     # allauth's password and signup forms are not routed (no passwords); closed all the same.
     "login": "20/h/ip",
     "signup": "5/d/ip",
@@ -286,10 +301,12 @@ LINK_CODES_OFF_MINUTES = 10  # codes stop this long after too many wrong ones (l
 # ---- Likes and the player's own items (members.likes, members.items) ----
 
 # The photos and designs are read from FORZA_GAME_DATA too (community.json, designs.json). A
-# key's likes count in public once its first sign-in signed by its key is LIKES_AFTER_HOURS old
-# and it has signed in on LIKES_SIGNED_DAYS days (the game server's firstSigned and signedDays).
-LIKES_AFTER_HOURS = 72
-LIKES_SIGNED_DAYS = 2
+# key's likes count in public as soon as it qualifies for its link (a result on the boards at any
+# time, a speed trap is enough: members.game.played). A wait can be added: its first sign-in signed by its key
+# LIKES_AFTER_HOURS old and signed sign-ins on LIKES_SIGNED_DAYS days (the game server's
+# firstSigned and signedDays). Both 0, no wait, by default.
+LIKES_AFTER_HOURS = int(env("FORZA_LIKES_AFTER_HOURS", "0"))
+LIKES_SIGNED_DAYS = int(env("FORZA_LIKES_SIGNED_DAYS", "0"))
 LIKE_COUNTS_SECONDS = 60  # the public totals are counted again at most this often (per worker)
 # The likes of a photo or design that is no longer in community.json or designs.json (the operator
 # deleted it, the game removed it, the screening took it down) are deleted once it has been missing
@@ -301,6 +318,43 @@ LIKES_PURGE_GRACE_DAYS = 7
 GAME_URL = env("FORZA_GAME_URL").rstrip("/") or None
 OWNER_TOKEN = env("FORZA_OWNER_TOKEN")
 GAME_TIMEOUT = 10
+
+# ---- Photo of the Month (members.potm) ----
+
+# The first contest month, YYYY-MM (UTC). Unset: no contest, and its routes answer 404.
+POTM_FROM = env("FORZA_POTM_FROM")
+if POTM_FROM and not re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", POTM_FROM):
+    raise RuntimeError("FORZA_POTM_FROM is a month, YYYY-MM (README.md, Photo of the Month)")
+# A like counts for the contest only when the account linked to its key was at least this many
+# days old when the like was given (on top of the public totals' rules). 0, no age rule, by default.
+POTM_ACCOUNT_DAYS = int(env("FORZA_POTM_ACCOUNT_DAYS", "0"))
+POTM_TOP = 20             # entries in the public standings
+POTM_SECONDS = 60         # the standings are counted again at most this often (per worker)
+
+# ---- The mods and texture packs hub (members.hub; hub/ beside forza_live/ for its worker) ----
+
+# Off unless FORZA_HUB=1: every /api/hub/ route answers 404 and no upload is taken.
+HUB = env_flag("FORZA_HUB")
+# The folders the hub shares with its scanning worker and its download host (hub/README.md):
+# incoming (this service writes uploads and jobs; the worker reads them), checked (the worker
+# writes clean zips and results; this service reads and removes them) and public (this service
+# copies approved zips there; the download host serves it read-only). Never inside a web root.
+HUB_DIR = Path(env("FORZA_HUB_DIR", str(DATA_DIR / "hub")))
+HUB_INCOMING = Path(env("FORZA_HUB_INCOMING", str(HUB_DIR / "incoming")))
+HUB_CHECKED = Path(env("FORZA_HUB_CHECKED", str(HUB_DIR / "checked")))
+HUB_PUBLIC = Path(env("FORZA_HUB_PUBLIC", str(HUB_DIR / "public")))
+# The download host's origin, another host name than the site's: https://downloads.example
+HUB_DOWNLOADS = env("FORZA_HUB_DOWNLOADS").rstrip("/")
+if HUB and not HUB_DOWNLOADS.startswith("https://") and not (DEBUG or TESTING):
+    raise RuntimeError("FORZA_HUB=1 needs FORZA_HUB_DOWNLOADS, the download host (https://...)")
+if HUB and urlsplit(HUB_DOWNLOADS).hostname == SITE_HOST:
+    raise RuntimeError("FORZA_HUB_DOWNLOADS must be another host name than the site's")
+HUB_MAX_BYTES = int(env("FORZA_HUB_MAX_MB", "512")) << 20   # one upload
+HUB_QUOTA_BYTES = int(env("FORZA_HUB_QUOTA_GB", "50")) << 30  # everything the hub keeps on disk
+HUB_QUEUE_MAX = 100       # uploads waiting for the worker or a maintainer, in all
+HUB_OPEN_MAX = 3          # an account's items waiting (draft, uploading, queued or in review)
+HUB_REPORTS_HIDE = 3      # reports from keys that count that hide a live item until it is checked
+HUB_SECONDS = 60          # the public list is made again at most this often (per worker)
 
 LANGUAGE_CODE = "en-us"
 TIME_ZONE = "UTC"

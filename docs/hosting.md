@@ -100,8 +100,8 @@ publishes are in the pages listed under [Going further](#going-further).
    Both lines should say PASS. (It checks the TCP port one above the UDP port: give it the
    UDP tunnel's address only when the TCP tunnel's port is that one plus 1.)
 
-8. Players connect in the launcher: **Settings**, **Online**, **My own server**, then type
-   your server's address (`host`, or `host:port` when it is not 21200). Optional: list the
+8. Players connect in the launcher: **Online > Servers**, **Add a server** with your server's
+   address (`host`, or `host:port` when it is not 21200), then select it and **Use this server**. Optional: list the
    names players type in `.env` (`FORZA_SERVER_NAMES=your.domain.example`, comma separated,
    without the port), so the server refuses signatures made for other servers.
 
@@ -114,9 +114,15 @@ publishes are in the pages listed under [Going further](#going-further).
        git pull
        docker compose up -d --build
 
+   To go back to the version before, do not just check it out: stop the server and follow
+   [rolling back](operating.md#scores-on-disk) first (one command puts the scores' journal in
+   `scoreboards.json`, which is all an older version reads).
+
 10. **Backups.** Everything the server keeps (players, friends, clubs, scores, photos,
     designs) is in `data/`. Stop the server for a moment so every file is complete, and copy
-    the folder:
+    the whole folder. Some files go together, and one copied alone while the server runs may
+    not be complete (`scoreboards.json` without `scoreboards.journal`:
+    [scores on disk](operating.md#scores-on-disk)):
 
         docker compose stop
         tar czf forza-live-data-$(date +%F).tar.gz data

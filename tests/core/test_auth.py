@@ -5,6 +5,7 @@ challenge and binding on first use; the upgrade from a raw friends key and the r
 after it; a conflicting upgrade; what a stolen stored value can do (nothing); raw keys until
 --raw-key-cutoff. Drives the server's handlers directly."""
 
+import asyncio
 import hashlib
 import json
 import os
@@ -356,6 +357,73 @@ class SignedCallTest(Base):
         self.assertEqual(results[2:], [(2, 5), (2, 5)])
         self.assertEqual(auth.COUNTS["refused busy"], 2)
 
+    def spent(self):
+        """The server's check budget spent, refilling only after a test's worth of time."""
+        auth._budget[:] = [0.0, time.monotonic()]
+        patcher = mock.patch.object(auth, "VERIFY_RATE", (0.001, 2))
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def http_logon(self, seed=SEED):
+        """Logon2 as the HTTP handler answers it: (status, content type, reply)."""
+        headers = {"x-classname": "Forza.WebServices.User, Forza.WebServices",
+                   "x-method": "Logon2", "x-userid": "0x%x" % XUID}
+        body = bytes(x.encode(x.UserLogon2_Params, {"loginData": {
+            "qwXuid": XUID, "wzGamerTag": "DriverA", "currentCareerLevel": 3}}))
+        headers[auth.HEADER] = auth.auth_header(seed, MAIN, XUID, "POST", TITLE, body, headers)
+        return asyncio.run(srv.lsp_answer(self.server, "POST", TITLE, headers, body,
+                                          ("127.0.0.1", 50000)))
+
+    def test_a_busy_check_is_not_a_forged_call(self):
+        self.spent()
+        headers = {"x-userid": "0x%x" % XUID}
+        headers[auth.HEADER] = auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b"", headers)
+        self.assertEqual(lsp.verify_caller(self.server, XUID, headers, "POST", TITLE, b""),
+                         lsp.BUSY)
+        with mock.patch.object(lsp.log, "warning") as warned:
+            self.assertEqual(self.race_stats(1), lsp.BUSY_REPLY)
+        warned.assert_not_called()  # not "not signed by its own key: refused"
+        self.assertIsNone(self.last_race())
+        self.assertEqual(self.status(self.read()), (0, 0))  # reads are answered
+
+    def test_a_busy_logon_is_checked_again(self):
+        self.spent()
+        waits = []
+
+        async def wait(seconds):  # the budget refills while the handler waits
+            waits.append(seconds)
+            if len(waits) == 2:
+                auth._budget[0] = 5.0
+
+        with mock.patch.object(srv.asyncio, "sleep", wait):
+            status, _, reply = self.http_logon()
+        self.assertEqual(status, 200)
+        self.assertEqual(self.status(reply), (0, 0))  # signed in
+        self.assertEqual(waits, [srv.BUSY_WAIT] * 2)
+        self.assertEqual(auth.COUNTS["refused replay"], 0)  # the same nonce, checked again
+        self.assertEqual(auth.COUNTS["signed"], 1)
+
+    def test_still_busy_after_the_retries(self):
+        self.spent()
+
+        async def wait(seconds):
+            pass
+
+        with mock.patch.object(srv.asyncio, "sleep", wait):
+            status, _, reply = self.http_logon()
+        self.assertEqual((status, reply), (200, lsp.BUSY_REPLY))
+        self.assertEqual(auth.COUNTS["refused busy"], srv.BUSY_RETRIES + 1)
+        self.assertEqual(auth.COUNTS["busy after retries"], 1)
+
+    def test_a_forged_logon_is_not_retried(self):
+        async def wait(seconds):
+            raise AssertionError("waited for a forged call")
+
+        with mock.patch.object(srv.asyncio, "sleep", wait):
+            status, _, reply = self.http_logon(seed=SEED_B)
+        self.assertEqual(self.status(reply), (2, 5))
+        self.assertNotEqual(reply, lsp.BUSY_REPLY)
+
 
 class UdpSignInTest(Base):
     def test_the_welcome_has_the_time_and_a_challenge(self):
@@ -511,15 +579,25 @@ class ChangedHelloTest(TwoDrivers):
 
     def test_a_spent_player_budget_proves_nothing(self):
         with self.spend_player_budget():
-            peer, welcome = self.changed()
+            peer, welcome = self.changed(seed=SEED_B)  # even signed with DriverB's own key
         self.assertEqual(auth.COUNTS["hello checks skipped"], 1)
         self.assert_unproven(peer, welcome)
 
     def test_a_spent_server_budget_proves_nothing(self):
         with self.spend_server_budget():
-            peer, welcome = self.changed()
+            peer, welcome = self.changed(seed=SEED_B)
         self.assertEqual(auth.COUNTS["checks over budget"], 1)
         self.assert_unproven(peer, welcome)
+
+    def test_another_key_s_xuid_costs_no_check(self):
+        """A HELLO for an XUID bound to another key cannot prove it whatever its signature: it is
+        refused before a check is spent on it."""
+        left = self.a.auth_budget[0]
+        with mock.patch.object(ed25519, "verify", side_effect=AssertionError("checked")):
+            peer, welcome = self.changed()  # DriverB's XUID, DriverA's key
+        self.assert_unproven(peer, welcome)
+        self.assertEqual((auth.COUNTS["refused another installation"], auth.COUNTS["hello checks skipped"]), (1, 0))
+        self.assertGreaterEqual(self.a.auth_budget[0], left)  # nothing of DriverA's budget either
 
     def test_a_spent_budget_binds_no_new_xuid(self):
         """An XUID with no key on record is neither bound nor proven by a HELLO left unchecked."""
@@ -625,11 +703,11 @@ class ChangedHelloTest(TwoDrivers):
         with mock.patch.object(ed25519, "verify", wraps=ed25519.verify) as verify:
             with self.spend_player_budget():
                 for i in range(10):
-                    self.assertFalse(self.changed(name=b"DriverB%d" % i)[0].friends_ok)
+                    self.assertFalse(self.changed(name=b"DriverB%d" % i, seed=SEED_B)[0].friends_ok)
             self.assertEqual((verify.call_count, auth.COUNTS["hello checks skipped"]), (0, 10))
             self.refill()
             with self.spend_server_budget():
-                self.assertFalse(self.changed()[0].friends_ok)
+                self.assertFalse(self.changed(seed=SEED_B)[0].friends_ok)
             self.assertEqual((verify.call_count, auth.COUNTS["checks over budget"]), (0, 1))
         self.refill()
         self.assertTrue(self.keep_alive()[0].friends_ok)  # checked again once there is budget
@@ -809,7 +887,7 @@ class RawKeyTest(Base):
         self.assertIn(b"Friends are off: this version of the game is too old", told)
         self.assertIn(b"Chat is off: this version of the game is too old", told)
         self.assertEqual(self.status(self.read(seed=None, raw=KEY.hex())), (0, 0))
-        # an upgrade still works after the cutoff
+        # an upgrade still works after the cutoff (for auth.UPGRADE_GRACE: test_auth_limits.py)
         self.assertTrue(self.sign_in(addr=("127.0.0.1", 20006), token=6)[0].friends_ok)
         self.assertEqual(self.status(self.race_stats(2)), (0, 0))
 

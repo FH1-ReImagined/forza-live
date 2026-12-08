@@ -16,8 +16,10 @@ confirms the account it was shown. A token, code or address that leaks is useles
     POST /api/link/claim                 {"token"} or {"code"}: this account claims it
     POST /api/link/remove                {}: needs a sign-in in the past 10 minutes
 
-1. The launcher starts a request. The key must be bound on the game server, not banned, and
-   have a gamertag and a signed sign-in there. It gets a token (256 bits, for the browser's
+1. The launcher starts a request, signed by the key the XUID is bound to on the game server
+   (which binds a key only on a HELLO that key signed). The XUID must not be banned and have a
+   gamertag and a result on the boards there, at any time (members.game.played: a speed trap is
+   enough). It gets a token (256 bits, for the browser's
    address, never shown) and a code (8 characters, for another device). A new request ends the
    XUID's previous one.
 2. In the browser the signed-in account peeks (sees the gamertag) and claims it.
@@ -27,8 +29,9 @@ confirms the account it was shown. A token, code or address that leaks is useles
 
 Rules: one key per account and one account per key; a key or an account links at most once a
 day; the key holder can always unlink and sign the account out everywhere. When the key the XUID
-is bound to is no longer the pinned one, the link freezes until the operator checks it. Nothing
-here returns an XUID.
+is bound to is no longer the pinned one, the link freezes until the operator checks it: that key
+can neither unlink it, sign its account out nor replace it with a new link. Nothing here returns
+an XUID.
 """
 
 import hashlib
@@ -60,6 +63,9 @@ log = logging.getLogger("members")
 CODES_OFF = "fh:link-codes-off"
 LINKS_HALF_WARNED = "fh:links-half-warned"
 REQUEST_ID = re.compile(r"[0-9a-f]{32}")
+# What the launcher and the site show for 409 "play online first" (the error itself stays).
+UPLOAD_FIRST = ("Upload one speed trap first: in game, with the Public server picked, drive through any speed "
+                "trap camera, then try again.")
 State = Literal["pending", "claimed", "declined", "linked", "cancelled", "expired"]
 
 
@@ -267,9 +273,10 @@ def link_start(request, body: StartIn):
     xuid, hx, pub = caller(request)
     if game.banned(xuid):
         raise Refused(403, "not available")
+    pinned_link(hx, pub)  # a link another key pinned is the operator's to move, not a new key's
     tag = game.gamertag(xuid)
-    if not tag or not isinstance(game.player(xuid).get("firstSigned"), int):
-        raise Refused(409, "play online first")
+    if not tag or not game.played(game.player(xuid)):
+        raise Refused(409, "play online first", message=UPLOAD_FIRST)
     if not may_change(request, change_keys(hx)):
         raise Refused(429, "changed in the past day")
     spend(request, "link_start", "x:" + hx)
@@ -320,6 +327,7 @@ def link_confirm(request, rid: str, body: ConfirmIn):
         raise Refused(409, "the key changed")
     if game.banned(xuid):
         raise Refused(403, "not available")
+    pinned_link(hx, pub)
     keys = change_keys(hx, user)
     if not may_change(request, keys):
         raise Refused(429, "changed in the past day")

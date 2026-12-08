@@ -37,18 +37,27 @@ Message FRIEND (UDP kind 22), body op u8 then (big endian; strings u8 length + U
 
 Limits: MAX_FRIENDS friends, MAX_PENDING requests waiting each way, MAX_BLOCKED blocks;
 REQUESTS_PER_MIN requests sent, ACTIONS_PER_MIN other changes, SEARCHES_PER_MIN searches
-per player. A request to a player who blocked you looks sent but is dropped.
+per player. A request to a player who blocked you looks sent but is dropped. The file holds at
+most limits.MAX_PLAYERS records with a key (the cap of the player records; new bindings come at a
+bounded rate, auth.FirstUse) and as many without one, which only other players' actions make (a
+name someone blocked, a request to a player who has not signed in with a key): those never take
+a new player's place, and the oldest that hold nothing but a name go when there are too many. So
+no sender can grow the file without end, nor keep new players out of it.
 """
 
+import asyncio
 import hashlib
 import json
 import logging
 import os
+import pickle
 import struct
+import threading
 import time
 import zlib
 
 from forza_live.core import auth
+from forza_live.core import bans
 from forza_live.core import limits
 from forza_live.core import durable
 
@@ -70,7 +79,11 @@ REQUESTS_PER_MIN = 10
 ACTIONS_PER_MIN = 60
 SEARCHES_PER_MIN = 30
 LISTS = (0.5, 4)  # list answers per second and burst
-FORGET_DAYS = 180  # a player with no friends, requests or blocks is forgotten after this
+# A record with no key, friends, requests or blocks (a name someone blocked) is forgotten after this
+FORGET_DAYS = 180
+# When the records without a key are at their cap and none of them can go (Store.spare), the
+# store is not searched again for this long: the search reads every record.
+SPARE_SEARCH = 60.0
 KEY_SIZE = 16
 STATUS_MAX = 60
 
@@ -95,6 +108,10 @@ def key_hash(key):
     return hashlib.sha256(bytes(key)).hexdigest()
 
 
+class Full(Exception):
+    """The store has no room for another record without a key (Store.get)."""
+
+
 class Store:
     """The players' relations: {xuid: {"name", "seen", "key", "friends", "in", "out",
     "blocked"}}, each relation a {xuid hex: since} map, kept symmetric (A's "out" is B's
@@ -106,19 +123,82 @@ class Store:
         self.dirty = False
         self.saved = 0.0
         self.on_rebind = []  # fn(xuid, old binding, new binding): auth.rebind
+        self.first_use = auth.FirstUse()  # the budgets of new bindings
+        self.checks = auth.Checks()  # and of signature checks per client address
+        # The records with a key ("pub" or "key"): counted as they are bound (bind) and again
+        # at every load and save.
+        self.keyed = 0
+        self.searched = 0.0  # monotonic time until which spare() does not look for room again
+        self.saving = False  # a thread is writing the file (maybe_save)
+        self._file = threading.Lock()  # one writer of the file at a time
+        self._saves = self._written = 0  # saves begun, and the latest of them that is on disk
 
     @staticmethod
     def hx(xuid):
         return "%016X" % xuid
 
-    def get(self, xuid, create=False):
+    @staticmethod
+    def has_key(p):
+        return bool(p.get("pub") or p.get("key"))
+
+    def count(self):
+        self.keyed = sum(1 for p in self.players.values() if self.has_key(p))
+
+    def full(self):
+        """No room for another player's key: limits.MAX_PLAYERS records have one (records
+        already here stay, and are all loaded). Only a player's own first sign-in makes such a
+        record, so nothing anyone else does fills this."""
+        return self.keyed >= limits.MAX_PLAYERS
+
+    def spare(self):
+        """Whether a record without a key may be added: there are fewer than limits.MAX_PLAYERS
+        of them, once those that hold nothing but a name (the oldest first) have made room."""
+        cap = limits.MAX_PLAYERS
+        if len(self.players) - self.keyed < cap:
+            return True
+        now = time.monotonic()
+        if now < self.searched:  # looked a moment ago, and found none to drop
+            return False
+        self.count()  # exact, before anything is dropped for it
+        over = len(self.players) - self.keyed - cap
+        if over < 0:
+            return True
+        names = sorted((p["seen"], k) for k, p in self.players.items()
+                       if not self.has_key(p) and not (p["friends"] or p["in"] or p["out"]
+                                                       or p["blocked"] or p.get("muted")))
+        for _, k in names[:over + max(1, cap // 10)]:  # a tenth at once: not a scan for each
+            del self.players[k]
+            self.dirty = True
+        if len(self.players) - self.keyed < cap:
+            return True
+        self.searched = now + SPARE_SEARCH
+        return False
+
+    def get(self, xuid, create=False, own=False):
+        """The XUID's record, made when `create`. `own`: for the key its player is being bound
+        to (the caller saw to full()); else a record without a key, which Full refuses when
+        there is no room for one (the message that asked for it is dropped,
+        server.datagram_received, or answered without it)."""
         k = self.hx(xuid)
         p = self.players.get(k)
         if p is None and create:
+            if not own and not self.spare():
+                raise Full("friends store: no room for a record without a key (%d records)"
+                           % len(self.players))
             p = self.players[k] = {"name": "", "seen": time.time(), "key": "", "friends": {},
                                    "in": {}, "out": {}, "blocked": {}}
             self.dirty = True
         return p
+
+    def bind(self, p, pub="", key=""):
+        """Binds the record to a public key (hex), or to the SHA-256 of a raw friends key."""
+        if not self.has_key(p):
+            self.keyed += 1
+        if pub:
+            p["pub"], p["key"] = pub, ""
+        else:
+            p["key"] = key
+        self.dirty = True
 
     def relation(self, a, b):
         """What b is to a (FRIEND, INCOMING, OUTGOING, BLOCKED, or 0)."""
@@ -152,13 +232,16 @@ class Store:
         Never for an XUID bound to a public key (auth.py)."""
         if len(key) != KEY_SIZE:
             return False
-        p = self.get(xuid, create=True)
+        p = self.get(xuid)
+        if (p is None or not self.has_key(p)) and self.full():
+            return False
+        if p is None:
+            p = self.get(xuid, create=True, own=True)
         if p.get("pub"):
             return False
         h = key_hash(key)
         if not p["key"]:
-            p["key"] = h
-            self.dirty = True
+            self.bind(p, key=h)
             return True
         return p["key"] == h
 
@@ -221,33 +304,80 @@ class Store:
             data = durable.load(self.path)
             players = data["players"]
             cutoff = time.time() - FORGET_DAYS * 86400
+            # A record with a key stays however long its player is away: forgotten, its XUID
+            # would go to the first key that names it, with the player's record and scores.
             self.players = {k: p for k, p in players.items()
                             if p["friends"] or p["in"] or p["out"] or p["blocked"]
-                            or p["seen"] >= cutoff}
-            log.info("friends: %d player(s) from %s", len(self.players), self.path)
+                            or p.get("pub") or p.get("key") or p["seen"] >= cutoff}
+            self.count()
+            log.info("friends: %d player(s) from %s, %d with a key", len(self.players), self.path,
+                     self.keyed)
         except FileNotFoundError:
             pass
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("cannot read %s: %s", self.path, e)
 
+    def write(self, save, players):
+        """The file written and flushed. players: the records, or a pickle of them (a thread's
+        own copy). False, logged, when it could not be written. A save older than the one on
+        disk writes nothing: a thread's copy never lands on a later save()."""
+        with self._file:
+            if save < self._written:
+                return True
+            if isinstance(players, bytes):
+                players = pickle.loads(players)
+            try:
+                tmp = self.path + ".tmp"
+                with open(tmp, "w") as f:
+                    json.dump({"version": 1, "players": players}, f)
+                durable.replace(tmp, self.path)
+            except OSError as e:
+                log.warning("cannot write %s: %s", self.path, e)
+                return False
+            self._written = save
+            return True
+
     def save(self):
+        """The file written here and now: True when it is on disk. On the event loop only where
+        the caller needs that answer (an event's enrollment, the server's stop): the file is
+        megabytes, see maybe_save."""
         if not self.path:
             return False
-        try:
-            tmp = self.path + ".tmp"
-            with open(tmp, "w") as f:
-                json.dump({"version": 1, "players": self.players}, f)
-            durable.replace(tmp, self.path)
-        except OSError as e:
-            log.warning("cannot write %s: %s", self.path, e)
+        self._saves += 1
+        if not self.write(self._saves, self.players):
             return False
         self.dirty = False
         self.saved = time.monotonic()
+        self.count()
         return True
 
     def maybe_save(self):
-        if self.dirty and time.monotonic() - self.saved >= 2:
-            self.save()
+        """Every second from the main loop: a changed store is written, at most every 2 s, by
+        a thread, from a copy made here. The copy (a pickle) takes 3 ms for a file of 1.7 MB on
+        a fast desktop, where writing the JSON on the loop took 45 ms, and more on a slower
+        server (#67). A write that fails leaves the store changed, for the next round."""
+        if not self.dirty or self.saving or time.monotonic() - self.saved < 2:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self.save()  # no event loop (a tool, a test): here
+            return
+        if not self.path:
+            return
+        self._saves += 1
+        copy = pickle.dumps(self.players, pickle.HIGHEST_PROTOCOL)
+        self.dirty, self.saving, self.saved = False, True, time.monotonic()
+        self.count()
+
+        def done(written):
+            self.saving = False
+            if written.cancelled() or written.exception() or not written.result():
+                self.dirty = True
+                if not written.cancelled() and written.exception():  # write() logs an OSError
+                    log.error("cannot write %s: %r", self.path, written.exception())
+
+        loop.run_in_executor(None, self.write, self._saves, copy).add_done_callback(done)
 
 
 class Friends:
@@ -299,7 +429,8 @@ class Friends:
                 log.info("friends #%d %r: XUID %016X has another friends key", peer.id,
                          peer.name, peer.xuid)
             peer.friends_ok = ok
-        if getattr(peer, "auth_conflict", False) and not self.limited(peer.xuid, "linked", 1):
+        # Once a minute for each game: not for each XUID, which any other game can name.
+        if getattr(peer, "auth_conflict", False) and not self.limited(("game", peer.id), "linked", 1):
             self.tell(peer, auth.refusal(peer, "Friends and chat are off"))
 
     def came_or_went(self, xuid):
@@ -317,9 +448,12 @@ class Friends:
         if not p:
             return []
         rows = []
+        hidden = bans.banned_keys()
         for rel, field in ((FRIEND, "friends"), (INCOMING, "in"), (OUTGOING, "out"),
                            (BLOCKED, "blocked")):
             for k in p[field]:
+                if rel == INCOMING and k.upper() in hidden:
+                    continue  # a banned player's request waits, unseen, until the ban is lifted
                 x = int(k, 16)
                 state, status = 0, ""
                 if rel == FRIEND:
@@ -435,8 +569,13 @@ class Friends:
         if other == me:
             self.tell(peer, "That's you")
             return
-        for p in self.online(other):  # it may have signed in before it had the feature
-            self.store.seen(other, p.name)
+        try:
+            for p in self.online(other):  # it may have signed in before it had the feature
+                self.store.seen(other, p.name)
+            theirs = self.store.get(other, True)
+        except Full:  # a player with no record, and no room for one without a key
+            self.tell(peer, "%s can't take friend requests right now" % (name or "That player"))
+            return
         tag = self.store.name(other)
         rel = self.store.relation(me, other)
         if rel == FRIEND:
@@ -451,7 +590,7 @@ class Friends:
         if rel == OUTGOING:
             self.tell(peer, "You already asked %s" % tag)
             return
-        mine, theirs = self.store.get(me, True), self.store.get(other, True)
+        mine = self.store.get(me, True)
         if len(mine["friends"]) >= MAX_FRIENDS:
             self.tell(peer, "Your friends list is full (%d)" % MAX_FRIENDS)
             return
@@ -510,7 +649,10 @@ class Friends:
             self.tell(peer, "You blocked %d players already" % MAX_BLOCKED)
             return
         if name and not self.store.get(other):
-            self.store.seen(other, name[:15])
+            try:  # the name the blocker saw, for its list: a record nobody's key is bound to
+                self.store.seen(other, name[:15])
+            except Full:
+                pass  # no room for one: blocked all the same, under the name its XUID gives
         self.store.block(me, other)
         log.info("friends #%d %r blocked %r", peer.id, peer.name, self.store.name(other))
         self.tell(peer, "%s is blocked" % self.store.name(other))
@@ -526,16 +668,17 @@ class Friends:
         """Players whose gamertag contains the query: online ones first."""
         q = query.strip().lower()
         found = {}
+        hidden = bans.banned_xuids()  # banned players are found by nobody (core/bans.py)
         if q:
             for p in self.server.peers.values():
-                if p.xuid != peer.xuid and q in p.name.lower():
+                if p.xuid != peer.xuid and q in p.name.lower() and p.xuid not in hidden:
                     found.setdefault(p.xuid, (p.name, 1))
             if len(q) >= 2 or len(found) < MAX_RESULTS:
                 for k, p in self.store.players.items():
                     x = int(k, 16)
                     # Stored names can predate the ASCII rule: match and send the cleaned one.
                     name = self.store.name(x) if p["name"] else ""
-                    if name and q in name.lower() and x != peer.xuid:
+                    if name and q in name.lower() and x != peer.xuid and x not in hidden:
                         found.setdefault(x, (name, 0))
         rows = sorted(found.items(), key=lambda kv: (kv[1][0].lower() != q, -kv[1][1],
                                                      kv[1][0].lower()))[:MAX_RESULTS]
@@ -547,6 +690,6 @@ class Friends:
 
     def status(self):
         players = self.store.players.values()
-        return {"friends": {"players": len(self.store.players),
+        return {"friends": {"players": len(self.store.players), "with_key": self.store.keyed,
                             "friendships": sum(len(p["friends"]) for p in players) // 2,
                             "requests": sum(len(p["out"]) for p in players)}}

@@ -1,12 +1,14 @@
 """Likes and the player's own items (members.likes, members.items, members.game.counted), against
-a game server's data folder made here (community.json, designs.json beside friends.json, players/
+a game server's data folder made here (community.json, videos.json, designs.json beside
+friends.json, players/
 and banned_xuids.json), and the owner-only delete route of the game server itself
 (forza_live.content.owners) served on 127.0.0.1.
 
 The like rules: a linked, usable account only; public items only; never the key's own; one like
-per key. The public totals: only keys whose link is active and pinned, not banned, and whose
-first signed sign-in is 72 hours old with signed sign-ins on 2 days; a frozen, banned, unlinked or
-too new key does not count. 50,000 likes are counted in under a second. My items: the key's
+per key. The public totals: only keys whose link is active and pinned, not banned, and that have a
+result on the boards at any time (firstScore, a signed sign-in or not), at once by default, or
+after the operator's wait (LIKES_AFTER_HOURS, LIKES_SIGNED_DAYS, on firstSigned) when set; a
+frozen, banned, unlinked or unscored key does not count. 50,000 likes are counted in under a second. My items: the key's
 items in every state, and nobody else's. Deleting: a recent sign-in, the owner's item, the game
 server's own checks, and the likes go with it."""
 
@@ -33,6 +35,7 @@ from members.tests.test_links import SEED, SEED_B, SEED_C, XUID, XUID_B, LinkTes
 XUID_C = 0x0009000000000003
 PHOTOS = ["PHOTOAAAAAAA", "PHOTOBBBBBBB", "PHOTOCCCCCCC"]
 DESIGN, DESIGN_B = "DESIGNAAAAAA", "DESIGNBBBBBB"
+VIDEO, VIDEO_B = "VIDEOAAAAAAA", "VIDEOBBBBBBB"
 DAY = 86400
 B32 = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 
@@ -45,6 +48,13 @@ def photo(owner, status="live", title="Sunset", at=1_800_000_000):
     return {"owner": owner, "fileId": 1, "gamertag": "x", "title": title, "type": "jpeg", "takenAt": at,
             "created": at, "status": status, "approvedAt": at if status == "live" else None,
             "decidedAt": None, "note": "", "sha256": "0" * 64, "w": 1280, "h": 720, "size": 1}
+
+
+def video(owner, status="live", title="Subaru WRX '05 on Beaumont", at=1_800_000_000):
+    return {"owner": owner, "fileId": 2, "gamertag": "x", "title": title, "status": status, "created": at,
+            "takenAt": at, "approvedAt": at if status == "live" else None, "decidedAt": None, "note": "",
+            "clipSha256": "2" * 64, "clipSize": 1, "clip": {}, "seconds": 15.0, "w": 640, "h": 360,
+            "sha256": "3" * 64, "size": 1, "posterSha256": "4" * 64, "frames": 8}
 
 
 def design(owner, wid, web="clear", status="live", title="FLAMES", at=1_800_000_000, done=True):
@@ -63,6 +73,7 @@ class LikesTest(LinkTest):
         self.player(XUID_C, SEED_C, "DriverC")
         self.photos = {pid: photo(XUID) for pid in PHOTOS}
         self.designs = {"100000000": design(XUID, DESIGN), "100000001": design(XUID_B, DESIGN_B, at=1_800_000_100)}
+        self.videos = {VIDEO: video(XUID), VIDEO_B: video(XUID_B, at=1_800_000_200)}
         self.write_items()
         for x in (XUID, XUID_B, XUID_C):
             self.age(x)
@@ -74,15 +85,26 @@ class LikesTest(LinkTest):
             {"photos": self.photos, "uploads": {}, "serverUploads": [], "deleted": []}))
         (self.data / "designs.json").write_text(json.dumps(
             {"nextId": 100000002, "files": self.designs, "uploads": {}, "serverUploads": []}))
+        (self.data / "videos.json").write_text(json.dumps(
+            {"videos": self.videos, "uploads": {}, "serverUploads": [], "deleted": []}))
         items.forget()
 
     def age(self, xuid, days=4, signed_days=2, tag=None):
         """The key's first signed sign-in `days` ago, with signed sign-ins on `signed_days` days."""
         path = self.data / "players" / ("%016X.json" % xuid)
         record = json.loads(path.read_text())
-        record.update(firstSigned=int(time.time()) - int(days * DAY), signedDays=signed_days)
+        record.update(firstSigned=int(time.time()) - int(days * DAY), signedDays=signed_days,
+                      firstScore=int(time.time()) - int(days * DAY))
         if tag:
             record["gamertag"] = tag
+        path.write_text(json.dumps(record))
+
+    def unscored(self, xuid):
+        """The key's record without a result on the boards (no firstScore): a key that signed in
+        but never uploaded a speed trap or any other score."""
+        path = self.data / "players" / ("%016X.json" % xuid)
+        record = json.loads(path.read_text())
+        record.pop("firstScore", None)
         path.write_text(json.dumps(record))
 
     def linked(self, uid, seed, xuid):
@@ -127,6 +149,17 @@ class Liking(LikesTest):
         self.assertEqual(self.like(b, DESIGN, kind="photo").status_code, 404)  # not a photo's id
         self.assertEqual(self.totals("design"), {DESIGN: 1})
         self.assertEqual(self.totals("photo"), {})
+
+    def test_videos_too(self):
+        b, _ = self.linked("222", SEED_B, XUID_B)
+        self.assertEqual(self.like(b, VIDEO, kind="video").status_code, 200)
+        self.assertEqual(self.like(b, VIDEO, kind="photo").status_code, 404)  # not a photo's id
+        self.assertEqual(self.like(b, VIDEO_B, kind="video").status_code, 403)  # its own
+        self.assertEqual(self.totals("video"), {VIDEO: 1})
+        self.videos[VIDEO]["status"] = "held"  # back to the screening: out of the totals
+        self.write_items()
+        self.assertEqual(self.totals("video"), {})
+        self.assertEqual(self.like(b, VIDEO, kind="video").status_code, 404)
 
     def test_self_likes_are_refused(self):
         b, _ = self.linked("222", SEED_B, XUID_B)
@@ -226,7 +259,26 @@ class Counting(LikesTest):
         for browser in (self.b, self.c):
             self.like(browser)
 
-    def test_keys_count_72_hours_after_their_first_signed_sign_in_with_2_signed_days(self):
+    def test_keys_count_as_soon_as_they_have_a_result_on_the_boards(self):
+        # No wait by default: a key that signed in a minute ago with one signed day counts.
+        self.assertEqual((settings.LIKES_AFTER_HOURS, settings.LIKES_SIGNED_DAYS), (0, 0))
+        self.age(XUID_C, days=60 / DAY, signed_days=1)
+        self.assertEqual(self.totals(), {PHOTOS[0]: 2})
+        self.assertEqual(body(self.c.get_json("/api/me"))["link"]["counted"], True)
+        self.unscored(XUID_C)  # signed in, but no speed trap (or other score) yet
+        self.assertEqual(self.totals(), {PHOTOS[0]: 1})
+        self.assertEqual(body(self.like(self.c, PHOTOS[1]))["counted"], False)  # stored, not counted yet
+        self.assertEqual(body(self.c.get_json("/api/me"))["link"]["counted"], False)
+        self.age(XUID_C, days=60 / DAY, signed_days=1)  # its first speed trap: counted at once
+        self.assertEqual(self.totals(), {PHOTOS[0]: 2, PHOTOS[1]: 1})
+        record = self.data / "players" / ("%016X.json" % XUID_C)
+        # A speed trap from before the game signed its calls (the backfill), no signed sign-in: counted.
+        record.write_text(json.dumps({"gamertag": "DriverC", "logons": 9, "firstScore": 1}))
+        self.assertEqual(self.totals(), {PHOTOS[0]: 2, PHOTOS[1]: 1})
+        self.assertEqual(body(self.c.get_json("/api/me"))["link"]["counted"], True)
+
+    @override_settings(LIKES_AFTER_HOURS=72, LIKES_SIGNED_DAYS=2)
+    def test_the_wait_still_works_when_the_operator_sets_it(self):
         self.assertEqual(self.totals(), {PHOTOS[0]: 2})
         self.age(XUID_C, days=2.9, signed_days=5)
         self.assertEqual(self.totals(), {PHOTOS[0]: 1})
@@ -235,7 +287,8 @@ class Counting(LikesTest):
         self.age(XUID_C, days=3.01, signed_days=2)
         self.assertEqual(self.totals(), {PHOTOS[0]: 2})
         record = self.data / "players" / ("%016X.json" % XUID_C)
-        record.write_text(json.dumps({"gamertag": "DriverC", "logons": 9}))  # no signed sign-in at all
+        # A speed trap but no signed sign-in: the wait has nothing to start from.
+        record.write_text(json.dumps({"gamertag": "DriverC", "logons": 9, "firstScore": 1}))
         self.assertEqual(self.totals(), {PHOTOS[0]: 1})
         self.assertEqual(body(self.like(self.c, PHOTOS[1]))["counted"], False)  # stored, not counted yet
         self.assertEqual(body(self.c.get_json("/api/me"))["link"]["counted"], False)
@@ -267,7 +320,8 @@ class Counting(LikesTest):
         del self.friends["%016X" % XUID_C]
         self.write_friends()
         self.assertEqual(self.totals(), {PHOTOS[0]: 1})
-        self.assertEqual(body(self.like(self.c, PHOTOS[1])), {"error": "play online first"})
+        self.assertEqual(body(self.like(self.c, PHOTOS[1])), {"error": "play online first",
+                                                              "message": likes.KEY_FORGOTTEN})
         self.player(XUID_C, SEED_C, "DriverC")  # the same identity signs in again
         self.age(XUID_C)
         self.assertEqual(self.totals(), {PHOTOS[0]: 2})
@@ -338,7 +392,7 @@ class Counting(LikesTest):
             self.friends["%016X" % xuid] = {"name": "K%d" % i, "seen": now, "key": "", "pub": pub, "friends": {},
                                             "in": {}, "out": {}, "blocked": {}}
             (self.data / "players" / ("%016X.json" % xuid)).write_text(json.dumps(
-                {"gamertag": "K%d" % i, "firstSigned": now - 5 * DAY, "signedDays": 3 if i % 10 else 1}))
+                dict({"gamertag": "K%d" % i}, **({"firstScore": now - 5 * DAY} if i % 10 else {}))))
             links.append(GameLink(xuid="%016X" % xuid, pub=pub, user=user, gamertag="K%d" % i,
                                   linked_at=timezone.now()))
         self.write_friends()
@@ -353,7 +407,7 @@ class Counting(LikesTest):
         totals = likes.snapshot("photo")["counts"]
         took = time.perf_counter() - started
         self.assertLess(took, 1.0, "%.3f s" % took)
-        self.assertEqual(sum(totals.values()), 2250 * 20)  # every tenth key has signed in on one day only
+        self.assertEqual(sum(totals.values()), 2250 * 20)  # every tenth key has no result on the boards
         print("\n50,000 likes counted in %.0f ms" % (took * 1000))
 
 
@@ -367,6 +421,8 @@ class MyItems(LikesTest):
         self.designs["100000002"] = design(XUID, "DESIGNCCCCCC", web="pending", title="NEW", at=1_800_000_900)
         self.designs["100000003"] = design(XUID, "DESIGNDDDDDD", web="clear", status="hidden")  # 3 reports
         self.designs["100000004"] = design(XUID, "DESIGNEEEEEE", done=False)  # still uploading
+        self.videos["VIDEOCCCCCCC"] = video(XUID, status="converting", title="", at=1_700_000_000)
+        self.videos["VIDEODDDDDDD"] = video(XUID, status="held", title="Held", at=1_700_000_001)
         self.write_items()
 
     def test_the_key_s_items_in_every_state(self):
@@ -383,12 +439,15 @@ class MyItems(LikesTest):
             ("design", DESIGN): ("live", True, 1, "FLAMES"),
             ("design", "DESIGNCCCCCC"): ("pending", False, 0, "NEW"),
             ("design", "DESIGNDDDDDD"): ("hidden", False, 0, "FLAMES"),
+            ("video", VIDEO): ("live", True, 0, "Subaru WRX '05 on Beaumont"),
+            ("video", "VIDEOCCCCCCC"): ("pending", False, 0, ""),
+            ("video", "VIDEODDDDDDD"): ("held", False, 0, "Held"),
         })
         self.assertEqual([i.id for i in doc.items][:2], ["DESIGNCCCCCC", PHOTOS[1]])  # newest first
         self.assertNotIn(DESIGN_B, r.content.decode())  # Driver B's
         for x in (XUID, XUID_B):
             self.assertNotIn("%016X" % x, r.content.decode())
-        self.assertEqual([i["id"] for i in body(self.b.get_json("/api/me/items"))["items"]], [DESIGN_B])
+        self.assertEqual([i["id"] for i in body(self.b.get_json("/api/me/items"))["items"]], [VIDEO_B, DESIGN_B])
 
 
 class OwnerRoute(BaseHTTPRequestHandler):
@@ -463,6 +522,19 @@ class Deleting(LikesTest):
         self.assertEqual(r.status_code, 200, r.content)
         self.assertNotIn("100000001", json.loads((self.data / "designs.json").read_text())["files"])
 
+    def test_the_owner_deletes_a_video_and_its_likes_go(self):
+        (self.data / "videos" / "public").mkdir(parents=True)
+        (self.data / "videos" / "public" / (VIDEO + ".mp4")).write_bytes(b"mp4")
+        self.like(self.b, VIDEO, kind="video")
+        r = self.delete(self.a, "video", VIDEO)
+        self.assertEqual((r.status_code, body(r)), (200, {"ok": True, "deleted": True}))
+        self.assertEqual(OwnerRoute.seen[-1][0], "/owner/videos/%s/delete" % VIDEO)
+        self.assertNotIn(VIDEO, json.loads((self.data / "videos.json").read_text())["videos"])
+        self.assertFalse((self.data / "videos" / "public" / (VIDEO + ".mp4")).exists())
+        self.assertEqual(Like.objects.filter(kind="video").count(), 0)
+        self.assertEqual(self.delete(self.b, "video", VIDEO).status_code, 404)
+        self.assertEqual(self.delete(self.a, "video", VIDEO_B).status_code, 404)  # not theirs
+
     def test_only_the_owner(self):
         r = self.delete(self.b, "photo", PHOTOS[0])
         self.assertEqual((r.status_code, body(r)), (404, {"error": "not found"}))
@@ -535,6 +607,8 @@ class Unconfigured(LikesTest):
         b, _ = self.linked("222", SEED_B, XUID_B)
         (self.data / "community.json").write_text("{not json")
         (self.data / "designs.json").write_text(json.dumps({"files": {"1": {"owner": "x"}, "2": []}}))
+        (self.data / "videos.json").write_text(json.dumps({"videos": {"VIDEOAAAAAAA": {"owner": "x"},
+                                                                     "VIDEOBBBBBBB": []}}))
         items.forget()
         self.assertEqual(self.like(b).status_code, 404)
         self.assertEqual(body(b.get_json("/api/me/items"))["items"], [])

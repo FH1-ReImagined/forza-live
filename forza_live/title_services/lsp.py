@@ -25,12 +25,17 @@ services). This answers the ones online play needs:
                                the design storefront: paint jobs and vinyl groups (designs.py)
     GET /community/..., /admin/photos  community photos: signed photo mode uploads published
                                for the website's gallery (community.py)
+    GET /community/online.json  how many players are online now, for the website's home
+                               page: counts only (online.py)
     GET /community/designs.json, /community/design-img/..., /admin/designs
                                the design storefront's designs on the website, after
                                screening (design_feed.py)
-    POST /owner/photos/<id>/delete, /owner/designs/<id>/delete
-                               a player deletes their own photo or design from the website,
-                               through the website accounts service (owners.py)
+    GET /community/videos.json, /community/video/..., /admin/videos
+                               community videos: the game's movie uploads, converted to MP4
+                               off the request path and published after screening (videos.py)
+    POST /owner/photos/<id>/delete, /owner/designs/<id>/delete, /owner/videos/<id>/delete
+                               a player deletes their own photo, design or video from the
+                               website, through the website accounts service (owners.py)
     Xls.WebServices.Notifications  the Message Center (notifications.py): Rivals,
                                gifts, auctions and car club messages
 
@@ -43,25 +48,33 @@ served as they are for GET /storage/<path>.
 """
 
 import argparse
+import collections
 import contextvars
 import hmac
+import ipaddress
 import json
 import logging
 import os
 import time
 import urllib.parse
+import uuid
 
 from forza_live.core import auth
+from forza_live.core import bans
 from forza_live.world import campaign
 from forza_live.social import clubs
 from forza_live.content import community
+from forza_live.content import videos
 from forza_live.world import coop_ledger
 from forza_live.content import design_feed
 from forza_live.content import designs
 from forza_live.social import friends
 from forza_live.core import limits
+from forza_live.core import media
+from forza_live.content import online
 from forza_live.content import owners
 from forza_live.core import relays
+from forza_live.core import rooms
 from forza_live.core import server_list
 from forza_live.competition import leaderboards
 from forza_live.competition import objectives
@@ -88,6 +101,7 @@ DUMP = False
 # for them a round length (minutes) ends each round on a timer, and the players waiting in
 # the lobby load in with everyone at the next round (docs/online_vision.md).
 WORLD_ROUND_MINUTES = 0.0
+WORLD_FREE_ROAM_RIVALS = 0
 
 # The playlists "Find Game" offers. Hopper ids are Turn 10's: the game keeps per-hopper
 # options in its database (HopperRaces) and media/gametunablesettings
@@ -175,6 +189,12 @@ def add_arguments(parser):
                              "(default ./forza_live_data)")
     parser.add_argument("--dump-requests", action="store_true",
                         help="save every title server request to DATA_DIR/requests")
+    parser.add_argument("--website-address", action="append", default=[], metavar="IP[/BITS]",
+                        help="address of the website's web server or builder when it reaches "
+                             "this server from a public address or through the tunnel: no "
+                             "per-address budget for it on /community/img and /community/video "
+                             "(media.py; addresses on the home network and this machine never "
+                             "have one). Repeatable; env FORZA_WEBSITE_ADDRESSES, comma separated")
     parser.add_argument("--playground-games", default="",
                         help="the Playground Games playlist's rounds in turn, as game type "
                              "presets: 4 Infected, 5 Cat & Mouse, 6 King (default: all three, "
@@ -215,6 +235,8 @@ def add_arguments(parser):
                              "with no start) does: enforce keeps it unranked, log (the "
                              "default) only logs and counts it, off skips the check "
                              "(score_token.py)")
+    parser.add_argument("--world-free-roam-rivals", type=int, choices=range(3), default=0,
+                        help="number of shared CPU rivals in Horizon World free roam (default 0)")
     parser.add_argument("--world-round-minutes", type=float, default=WORLD_ROUND_MINUTES,
                         help="length of a Horizon World round in minutes (default "
                              "%(default)s: endless). Only for clients with world_drop_in off, "
@@ -223,11 +245,12 @@ def add_arguments(parser):
 
 
 def configure(args):
-    global DATA_DIR, DUMP, WORLD_ROUND_MINUTES
+    global DATA_DIR, DUMP, WORLD_ROUND_MINUTES, WORLD_FREE_ROAM_RIVALS
     DATA_DIR = args.data_dir
     DUMP = args.dump_requests
     auth.configure(args)
     WORLD_ROUND_MINUTES = max(0.0, args.world_round_minutes)
+    WORLD_FREE_ROAM_RIVALS = args.world_free_roam_rivals
     scores.TIME_TRIALS_ENABLED = args.time_trials
     scores.ENFORCE_TRAP_LIMITS = args.trap_limits and not args.no_trap_limits
     TEST_NOTIFICATIONS["on"] = args.test_notifications
@@ -237,8 +260,16 @@ def configure(args):
                      for xml in load_playground_rounds()}
         PLAYGROUND_ROUNDS[:] = [by_preset[p] for p in wanted if p in by_preset]
     os.makedirs(DATA_DIR, exist_ok=True)
+    check_admin_token()
+    bans.configure(DATA_DIR)
+    media.configure(os.environ.get("FORZA_WEBSITE_ADDRESSES", ""), *args.website_address)
+    if media.WEBSITE:
+        log.info("website addresses (no media budget of their own): %s",
+                 ", ".join(map(str, media.WEBSITE)))
     limits.configure(DATA_DIR)
-    scores.configure(DATA_DIR, args.server_id)
+    scores.configure(DATA_DIR, args.server_id, scored=first_score)
+    _scored.clear()
+    backfill_first_scores()
     score_token.configure(args.score_tokens)   # a bad FORZA_SCORE_TOKENS stops the start
     log.info("scoreboards: rows are tagged with server id %s; score tokens: %s", scores.server_id(),
              score_token.MODE)
@@ -246,8 +277,12 @@ def configure(args):
     market.configure(DATA_DIR)
     clubs.configure(DATA_DIR, load_player)
     notifications.configure(DATA_DIR)
+    # Read now: one that cannot be read stops the start (journal.Unreadable), as the boards do
+    notifications.STORE.load()
     community.configure(DATA_DIR, gamertag=lambda xuid: load_player(xuid).get("gamertag", ""))
-    photos.configure(DATA_DIR, proven=caller_signed, finished=community.photo_uploaded,
+    videos.configure(DATA_DIR)
+    # a finished upload is a movie (videos.py) or a picture (community.py)
+    photos.configure(DATA_DIR, proven=caller_signed, finished=videos.upload_finished,
                      removed=community.photo_removed)
     designs.configure(DATA_DIR, proven=caller_signed, trusted=caller_trusted)
     design_feed.configure()
@@ -298,6 +333,31 @@ def load_player(xuid):
         return {}
 
 
+# New player records an hour (and at once) for callers that prove nothing: an XUID with no key
+# on record, from a game older than the keys (or from anyone: X-UserId is the caller's word). A
+# call signed by its player's own key makes its record whenever it comes; a record that exists
+# is kept up as before. Without it, calls that name made-up XUIDs filled the players' folder to
+# limits.MAX_PLAYERS, after which no new player's record was kept.
+NEW_UNVERIFIED = (30 / 3600.0, 30)
+_new_unverified = {}  # DATA_DIR -> token bucket
+
+
+def keep_player(xuid, record):
+    """save_player for a title service call: a new record only for a caller that proved the
+    XUID, or within NEW_UNVERIFIED. False when it was not kept (the call is answered all the
+    same)."""
+    if not caller_trusted() and not os.path.exists(player_path(xuid)):
+        bucket = _new_unverified.setdefault(DATA_DIR, [float(NEW_UNVERIFIED[1]), time.monotonic()])
+        if not auth.spend(bucket, NEW_UNVERIFIED):
+            auth.COUNTS["unverified records refused"] += 1
+            auth.told("unverified records", logging.WARNING, "title: more new players without a key "
+                      "on record than %d an hour: their records are not kept (calls that name "
+                      "made-up XUIDs, or many games older than signed requests)", NEW_UNVERIFIED[1])
+            return False
+    save_player(xuid, record)
+    return True
+
+
 def save_player(xuid, record):
     path = player_path(xuid)
     os.makedirs(os.path.dirname(path), exist_ok=True)
@@ -329,8 +389,9 @@ PERMISSIONS = [{"MethodId": i, "Tier": 0, "IsEnabled": True, "Access": 0} for i 
 def signed_logon(record, now):
     """A sign-in signed by the player's own key: firstSigned (its time), signedDays (the UTC days
     with one) and lastSignedDay. The website accounts service (accounts/, website #4) reads them
-    to link a website account only to a key that has signed in here. An unsigned or forged
-    sign-in adds nothing, so nobody can age an XUID before its key is bound."""
+    only for its optional likes wait (FORZA_LIKES_AFTER_HOURS, FORZA_LIKES_SIGNED_DAYS, off by
+    default). An unsigned or forged sign-in adds nothing, so nobody can age an XUID before its
+    key is bound."""
     day = now // 86400
     record.setdefault("firstSigned", now)
     if record.get("lastSignedDay") != day:
@@ -338,10 +399,81 @@ def signed_logon(record, now):
         record["lastSignedDay"] = day
 
 
+# {XUID: (mtime_ns, size) of its record when it last had firstScore}: a result only stats the
+# record, and reads it again when it changed (a record put back without firstScore gets it again).
+_scored = {}
+
+
+def _stamp(xuid):
+    try:
+        st = os.stat(player_path(xuid))
+    except OSError:
+        return None
+    return st.st_mtime_ns, st.st_size
+
+
+def _has_first_score(xuid, record):
+    if isinstance(record.get("firstScore"), int):
+        _scored[xuid] = _stamp(xuid)
+        return True
+    return False
+
+
+def first_score(xuid):
+    """firstScore in the player's record: when it first got a result on this server's boards (a
+    speed trap, speed zone, event time or 1000 Club medal from a call that carries its own key:
+    scores.SCORED). The website accounts service links a website account to a key, and counts
+    its likes, only when its record has this. A player without a record (none, or
+    unreadable) gets none: Logon2 makes it."""
+    stamp = _stamp(xuid)
+    if stamp is None or _scored.get(xuid) == stamp:
+        return
+    record = load_player(xuid)
+    if not record or _has_first_score(xuid, record):
+        return
+    record["firstScore"] = int(time.time())
+    save_player(xuid, record)
+    _has_first_score(xuid, record)
+
+
+def backfill_first_scores():
+    """firstScore for the players who already had results on the boards before the server kept
+    it (scores.first_results: the time of their earliest row), so they need no new one. At every
+    start; a record that has it stays as it is, and an XUID without a record (it never signed in
+    here) gets none. Returns how many records it wrote."""
+    wrote = 0
+    for key, at in scores.first_results().items():
+        try:
+            xuid = int(key, 16)
+        except (TypeError, ValueError):
+            continue
+        if not os.path.exists(player_path(xuid)):
+            continue
+        record = load_player(xuid)
+        if not record or _has_first_score(xuid, record):
+            continue
+        record["firstScore"] = at or int(time.time())
+        save_player(xuid, record)
+        _has_first_score(xuid, record)
+        wrote += 1
+    if wrote:
+        log.info("title: firstScore kept for %d players with results from before it", wrote)
+    return wrote
+
+
 def user_logon2(xuid, body):
     params, _ = x.decode(x.UserLogon2_Params, body)
     login = params["loginData"]
-    xuid = login["qwXuid"] or xuid
+    named = login["qwXuid"]
+    if named and bans.refused(named, "sign-in (Logon2)"):  # the body's XUID: an X-UserId may be another's
+        return x.failure(5, BANNED)
+    if named and named != xuid:
+        # The call was checked for its X-UserId (verify_caller): the record it writes is that
+        # XUID's, never the one its body names, which may be anyone's.
+        who = auth.client()
+        log.warning("title: Logon2 for %016X names %016X in its body%s: refused", xuid, named,
+                    " (from %s)" % who.address if who is not None and who.address else "")
+        return x.failure(5, "not this player's call")
     login["wzGamerTag"] = limits.clean_gamertag(login["wzGamerTag"], xuid)
     record = load_player(xuid)
     now = int(time.time())
@@ -349,7 +481,7 @@ def user_logon2(xuid, body):
                   careerLevel=login["currentCareerLevel"], logons=record.get("logons", 0) + 1)
     if caller_signed():
         signed_logon(record, now)
-    save_player(xuid, record)
+    keep_player(xuid, record)
     log.info("title: Logon2 %016X '%s' level %d", xuid, login["wzGamerTag"],
              login["currentCareerLevel"])
     if TEST_NOTIFICATIONS["on"] and xuid not in TEST_NOTIFICATIONS["sent"]:
@@ -409,7 +541,7 @@ def user_write_race_stats(xuid, body):
                   races=record.get("races", 0) + 1, lastRace=dict(
                       {k: (v.hex() if isinstance(v, bytes) else v) for k, v in stats.items()},
                       verified=caller_trusted()))
-    save_player(xuid, record)
+    keep_player(xuid, record)
     log.info("title: race stats %016X: event %d hopper %d place %d/%d finished %d, level %d "
              "XP %d credits %d%s", xuid, stats["eventId"], stats["hopperId"],
              stats["userFinishPosition"], stats["maxPlaces"], stats["finished"],
@@ -459,7 +591,7 @@ def online_profile_update_all(xuid, body):
                      profile.get("onlineXP", 0), profile.get("onlineWristbandLevel", 0),
                      profile.get("numOnlineRaces", 0), profile.get("credits", 0))
         record.update(profile=profile, profileUpdated=int(time.time()))
-        save_player(xuid, record)
+        keep_player(xuid, record)
     return x.reply()
 
 
@@ -518,7 +650,7 @@ RACES_CAR_CLASS = 255
 
 
 GAME_OPTIONS_XML = """<GameOptions GameTypePreset="{preset}"{filter} TrackId="{track}" UseTraffic="false"
-    CollisionMode="Default" MaxPlayers="{players}" MaxAIPlayers="0" NumPlayerBuckets="1"
+    CollisionMode="Default" MaxPlayers="{players}" MaxAIPlayers="{rivals}" NumPlayerBuckets="1"
     NumTeams="0" HorizonTimeOfDayIsRandom="true" HorizonTimeOfDay="Invalid"
     PauseTimeOfDay="false" MinRecommendedCarClass="{car_class}" MaxRecommendedCarClass="{car_class}">
   <Buckets>
@@ -581,6 +713,7 @@ def default_round_xml(hopper, round_num):
         end, time_attr = "Time", ' Time="%d"' % round(WORLD_ROUND_MINUTES * 60)
     return GAME_OPTIONS_XML.format(
         preset=preset, track=track, laps=max(laps, 1), players=players,
+        rivals=WORLD_FREE_ROAM_RIVALS if hopper == WORLD_HOPPER and preset == 7 else 0,
         car_class=ANY_CAR_CLASS if hopper in WORLD_HOPPERS else RACES_CAR_CLASS,
         # the custom game's Free Roam preset sets it (GameOptionPresets.xml)
         filter=' GameTypeFilterType="FreeRoam"' if preset == 7 else "",
@@ -597,7 +730,9 @@ def hopper_get_game_options(server, xuid, body):
     hopper, round_num = params["hopperId"], params["roundNum"]
     path = os.path.join(DATA_DIR, "hoppers", "%d.xml" % hopper)
     found = server.world_of(xuid) if hopper in WORLD_HOPPERS and server else None
-    event_xml = world.WORLDS.next_round(*found, trusted=caller_trusted()) if found else None
+    # a converted world's co-op round is not the campaign's: Colorado's career (WORLD_ANSWERS)
+    event_xml = world.WORLDS.next_round(*found, trusted=caller_trusted(),
+                                        ledger_round=not rooms.call_world()) if found else None
     if event_xml:
         xml = event_xml
         log.info("title: hopper %d round %d for %016X: world %s event", hopper, round_num, xuid,
@@ -685,10 +820,16 @@ SERVICES = {
 #               longer use, or neither for an XUID that has a key on record (its game always
 #               signs, so a call without it is someone else's): calls that change anything are
 #               refused, reads are answered
-TRUSTED, UNVERIFIED, FORGED = "trusted", "unverified", "forged"
+#   BUSY        a signature not checked: the server's budget for checks was spent (auth.py,
+#               under load). Nothing is wrong with the call: one that changes anything gets
+#               BUSY_REPLY, which the HTTP handler takes for "check it again in a moment"
+#               (server.py lsp_answer); reads are answered
+TRUSTED, UNVERIFIED, FORGED, BUSY = "trusted", "unverified", "forged", "busy"
+BUSY_REPLY = x.failure(5, "server busy, try again")
 _caller = contextvars.ContextVar("lsp_caller", default=UNVERIFIED)
 _signed = contextvars.ContextVar("lsp_signed", default=False)
 READ_PREFIXES = ("Get", "Search", "Download")
+BANNED = "banned from this server"
 # Reads by name that change state: the session host's next round (a world's event).
 STATE_CHANGING = {("Hopper", "GetGameOptions")}
 UNVERIFIED_LOG_SECONDS = 600
@@ -707,13 +848,15 @@ def caller_signed():
 
 
 def verify_caller(server, xuid, headers, method="POST", path="", body=b""):
-    """TRUSTED, UNVERIFIED or FORGED for a call's X-UserId and its X-Forza-Auth signature
+    """TRUSTED, UNVERIFIED, FORGED or BUSY for a call's X-UserId and its X-Forza-Auth signature
     (or the X-Friends-Key of a game before signed requests)."""
     store = server.friends.store if server is not None else None
     if not auth.bound(store, xuid):
         return UNVERIFIED
     checked = auth.check_request(store, method, path, headers, body)
     if checked is not None:
+        if not checked.ok and checked.why == "busy" and checked.xuid == xuid:
+            return BUSY
         return TRUSTED if checked.ok and checked.xuid == xuid else FORGED
     given = headers.get("x-friends-key")
     if given is None:
@@ -738,6 +881,49 @@ def changes_state(short, method):
     return not method.startswith(READ_PREFIXES) or (short, method) in STATE_CHANGING
 
 
+# --- Converted worlds (core/rooms.py) -----------------------------------------------------------
+# A game in a converted world (Forza Horizon 2's or Fast & Furious's map, in a room of its own:
+# the player's room plus "+fh2" or "+anthem") plays another map with other roads. Its results are
+# not Colorado's: these calls are answered as the game expects for an accepted call, and nothing
+# of them is kept (the handler is not run). The answer is the one the server already gives a call
+# it keeps nothing of: a submission that is not a best or from a banned player (a new scoreId,
+# no ghost asked for), and the empty success of the others, which the game takes as done and
+# never sends again. kind: what the log line (once per session and kind) says was left out.
+def _not_a_best(xuid, body):
+    return x.reply(x.ScoreboardSubmitScore_Results, {"scoreId": uuid.uuid4().bytes,
+                                                     "uploadFiles": False})
+
+
+def _accepted(xuid, body):
+    return x.reply()
+
+
+WORLD_ANSWERS = {
+    ("Scoreboard", "SubmitScore"): ("scores", _not_a_best),      # speed traps, zones, online XP
+    ("Scoreboard", "SubmitScoreEx"): ("scores", _not_a_best),    # events and Rivals times
+    ("Scoreboard", "UploadFile"): ("ghosts", _accepted),         # never asked for: a stray one
+    ("Scoreboard", "NotifyRival"): ("rival messages", _accepted),
+    ("Challenge", "ChallengeCompleted"): ("1000 Club medals", _accepted),
+    ("User", "WriteRaceStats"): ("race stats", _accepted),       # also the challenges, co-op
+    ("User", "WriteRaceStatsEx"): ("race stats", _accepted),
+    ("OnlineProfile", "UpdateAll"): ("online profile (online XP)", _accepted),
+}
+
+
+def world_of_caller(server, xuid):
+    """(world key, session, room) of the converted world the caller's game is in (the server's
+    player_world, from the player's UDP sessions), or None: Colorado, or no server."""
+    lookup = getattr(server, "player_world", None)
+    if lookup is None or not xuid:
+        return None
+    try:
+        found = lookup(xuid)
+    except Exception:  # never fail a call over this: Colorado's, as before
+        log.exception("title: the world of %016X could not be looked up", xuid)
+        return None
+    return found if isinstance(found, tuple) and len(found) == 3 else None
+
+
 def service_call(headers, body, server=None, http_method="POST", path="/Services.Horizon/o.xtsw"):
     """bin/xtsw call -> reply body."""
     cls = headers.get("x-classname", "").split(",")[0]          # Forza.WebServices.Hopper
@@ -754,7 +940,17 @@ def service_call(headers, body, server=None, http_method="POST", path="/Services
     fn = SERVICES.get((short, method))
     if (short, method) == ("Hopper", "GetGameOptions"):  # needs the server's world sessions
         fn = lambda xuid, body: hopper_get_game_options(server, xuid, body)  # noqa: E731
+    if bans.refused(xuid, "%s.%s" % (short or cls, method)):
+        # The operator's ban list (core/bans.py): no sign-in, read or write of any kind. Logon2
+        # fails as a forged one does, which the game shows as a server it cannot sign in to.
+        return x.failure(5, BANNED)
     state = verify_caller(server, xuid, headers, http_method, path, body)
+    who = auth.client()
+    if state == TRUSTED and who is not None:
+        # A game's connection: not closed for a newer one while it is its player's (server.py)
+        who.proved, who.player, who.used = True, xuid, time.monotonic()
+    if state == BUSY and changes_state(short, method):
+        return BUSY_REPLY  # auth.py counted and logged it
     if state == FORGED and changes_state(short, method):
         log.warning("title: %s.%s for %016X %s: refused", cls, method, xuid,
                     "not signed by its own key" if auth.HEADER in headers or "x-friends-key"
@@ -772,35 +968,129 @@ def service_call(headers, body, server=None, http_method="POST", path="/Services
         log.info("title: %s.%s from %016X (%d bytes): empty answer", cls, method, xuid,
                  len(body))
         return x.reply() + bytes(EMPTY_ANSWER)
+    found = world_of_caller(server, xuid)
+    if found and (short, method) in WORLD_ANSWERS:
+        kind, fn = WORLD_ANSWERS[(short, method)]
+        rooms.left_out(kind, "%s.%s" % (short, method), found, xuid)
     token = _caller.set(state)
     signed = _signed.set(state == TRUSTED and auth.HEADER in headers)
     source = scores.set_source(state == TRUSTED, client_build(headers))  # rows' tags (#517)
+    in_world = rooms.set_call(found, xuid)  # what a call that stays must not keep (rooms.py)
     try:
         return fn(xuid, body)
     except ValueError as e:  # parameters that don't parse
         log.warning("title: %s.%s: bad parameters (%s): %s", cls, method, e, body.hex())
         return x.failure(2, "bad parameters")
     finally:
+        rooms.reset_call(in_world)
         scores.reset_source(source)
         _signed.reset(signed)
         _caller.reset(token)
 
 
 ADMIN_TOKEN = os.environ.get("FORZA_ADMIN_TOKEN", "")
+# The values the documentation shows in place of a token: never one (anyone has read them).
+PLACEHOLDER_TOKENS = ("choose-a-long-random-token", "choose-another-long-random-token",
+                      "choose-a-token", "<token>", "changeme")
+SHORT_TOKEN = 16  # characters: shorter, the start warns
+# Wrong tokens: TOKEN_FAILS from one address in TOKEN_FAIL_WINDOW s, and that address gets 403
+# for every token, the right one too, until the window has passed. All the requests that come
+# through the tunnel without an address of their own count as one address, so nobody outside
+# can lock the operator's own (the LAN, this machine) out. Each wrong token is a warning in the
+# log with its address, never the token.
+#   One source is the operator's and the outside's at once: this machine, when the tunnel's
+# agent runs on it and names no address (no --proxy-protocol-tcp), so that every request through
+# the tunnel comes from loopback as the operator's own do. A lock there would be the outside's to
+# turn on the operator. A token of SHORT_TOKEN characters or more cannot be guessed at any rate
+# the server answers, so there it is taken whatever came before, and wrong ones are only counted
+# and logged. A shorter one keeps the lock there too (the start says so): guessing it is the
+# greater harm.
+TOKEN_FAILS, TOKEN_FAIL_WINDOW = 10, 300.0
+_token_fails = {}  # address -> deque of monotonic times
+LOOPBACK = ("127.0.0.1", "::1")
+TUNNEL, SHARED = "the tunnel", "this machine (the tunnel's agent runs on it)"
+
+
+def admin_token():
+    """FORZA_ADMIN_TOKEN, or "" when it is unset or one of the documentation's placeholders."""
+    return "" if ADMIN_TOKEN.strip().lower() in PLACEHOLDER_TOKENS else ADMIN_TOKEN
+
+
+def check_admin_token():
+    """At the start: says so when the token is a placeholder (ignored) or short."""
+    if ADMIN_TOKEN and not admin_token():
+        log.error("FORZA_ADMIN_TOKEN is the documentation's placeholder: it is not taken as a token. "
+                  "Set a long random one (openssl rand -hex 32)")
+    elif ADMIN_TOKEN and len(ADMIN_TOKEN) < SHORT_TOKEN:
+        log.warning("FORZA_ADMIN_TOKEN has only %d characters: set a long random one (openssl rand "
+                    "-hex 32). While it is this short, wrong tokens through a tunnel agent on this "
+                    "machine lock this machine's own requests out too", len(ADMIN_TOKEN))
+
+
+loggable = limits.loggable  # a request's path for the log: without the value of a token=
+
+
+def token_source(peer):
+    """What a token is counted against: the client's address (auth.Client: the PROXY header's
+    behind the tunnel; an IPv6 one by its /64), else the peer's; for a tunnelled request
+    without one TUNNEL, or SHARED when the tunnel's agent is on this machine."""
+    who = auth.client()
+    if who is not None and who.address:
+        return who.address
+    ip = peer[0] if peer else "?"
+    if not limits.is_trusted_proxy(ip):
+        return limits.address_key(ip)
+    try:
+        return SHARED if ipaddress.ip_address(ip).is_loopback else TUNNEL
+    except ValueError:
+        return TUNNEL
+
+
+def token_locked(source, now=None):
+    now = time.monotonic() if now is None else now
+    fails = _token_fails.get(source)
+    while fails and now - fails[0] > TOKEN_FAIL_WINDOW:
+        fails.popleft()
+    if fails is not None and not fails:
+        del _token_fails[source]
+    return bool(fails) and len(fails) >= TOKEN_FAILS
+
+
+def token_failed(source, what, now=None, lock=True):
+    """A wrong operator token from source: counted and logged. `lock`: whether TOKEN_FAILS of
+    them stop every token from it (is_admin), or only their log lines."""
+    now = time.monotonic() if now is None else now
+    if len(_token_fails) > 10000:
+        _token_fails.clear()
+    fails = _token_fails.setdefault(source, collections.deque())
+    fails.append(now)
+    log.warning("%s: a wrong admin token from %s%s", what, source,
+                " (%d in %d s: %s for now)" % (len(fails), TOKEN_FAIL_WINDOW,
+                                                "no token is taken from it" if lock
+                                                else "no more of them are logged")
+                if len(fails) >= TOKEN_FAILS else "")
 
 
 def is_admin(peer, headers, query):
     """Operator endpoints (/gift, /notify, /broadcast, /world/event): requests from this machine, or
     carrying the FORZA_ADMIN_TOKEN (header X-Admin-Token or ?token=). A request that came
-    through a reverse proxy (X-Forwarded-For / X-Real-IP) counts as remote."""
-    if ADMIN_TOKEN:
-        given = headers.get("x-admin-token") or query.get("token", [""])[0]
-        if hmac.compare_digest(given.encode(), ADMIN_TOKEN.encode()):
-            return True
+    through a reverse proxy (X-Forwarded-For / X-Real-IP) counts as remote. Wrong tokens are
+    counted per address (token_failed): after TOKEN_FAILS, none is taken from it for a while."""
+    given = headers.get("x-admin-token") or query.get("token", [""])[0]
+    if given and admin_token():
+        source = token_source(peer)
+        locked = token_locked(source)
+        # SHARED is the operator's own source too: a long token is taken from it all the same
+        open_to_all = source == SHARED and len(admin_token()) >= SHORT_TOKEN
+        if not locked or open_to_all:
+            if hmac.compare_digest(given.encode(), admin_token().encode()):
+                return True
+            if not locked:
+                token_failed(source, "operator endpoints", lock=not open_to_all)
     proxied = "x-forwarded-for" in headers or "x-real-ip" in headers or "forwarded" in headers
     # Behind a tunnel agent on this machine every internet request comes from loopback:
     # a trusted proxy's address is not "this machine", only the token admits then.
-    return (bool(peer) and peer[0] in ("127.0.0.1", "::1") and not proxied
+    return (bool(peer) and peer[0] in LOOPBACK and not proxied
             and not limits.is_trusted_proxy(peer[0]))
 
 
@@ -812,7 +1102,7 @@ def came_through_proxy(peer, headers):
 
 def is_local_admin(peer, headers):
     """is_admin for the operator endpoints that must never be used from the internet (community
-    photos' and the designs' moderation, community.py and design_feed.py): the
+    photos', videos' and the designs' moderation, community.py, videos.py and design_feed.py): the
     token only in its header (a query string ends
     up in logs and browser history), and nothing that came through the tunnel or a proxy (the
     token would cross it in plain text). From the LAN, an ssh tunnel or this machine."""
@@ -859,6 +1149,26 @@ def broadcast_request(query):
     except (ValueError, OverflowError) as e:
         return 400, "text/plain", str(e).encode()
     return 200, "application/json", json.dumps({"id": nid}).encode()
+
+
+def broadcasts_admin(method, path):
+    """GET /admin/broadcasts (the broadcasts players can still get) and POST
+    /admin/broadcasts/<id>/delete (one taken back: it leaves every Message Center at the next
+    poll); operator only."""
+    if path == "/admin/broadcasts":
+        if method != "GET":
+            return 405, "text/plain", b"GET lists them, POST /admin/broadcasts/<id>/delete"
+        return 200, "application/json", json.dumps({"broadcasts": notifications.broadcasts()},
+                                                   indent=1).encode()
+    parts = path[len("/admin/broadcasts/"):].split("/")
+    if len(parts) != 2 or parts[1] != "delete" or not parts[0].isdigit():
+        return 404, "text/plain", b"not found"
+    if method != "POST":
+        return 405, "text/plain", b"POST"
+    nid = int(parts[0])
+    if not notifications.delete_broadcast(nid):
+        return 404, "application/json", json.dumps({"error": "no such broadcast"}).encode()
+    return 200, "application/json", json.dumps({"deleted": nid}).encode()
 
 
 def notify_request(query):
@@ -910,7 +1220,9 @@ def handle(server, method, path, headers, body, peer):
         log.info("LSP %s.%s (%d bytes)", headers.get("x-classname", "?").split(",")[0],
                  headers.get("x-method", "?"), len(body))
         return 200, "bin/xtsw", service_call(headers, body, server, method, path)
-    log.info("LSP request %s %s (%d bytes)", method, path, len(body))
+    if url.path == online.PATH:  # players online now, for the website (online.py): polled,
+        return online.handle(server, method, WORLD_HOPPERS)  # so not in the request log
+    log.info("LSP request %s %s (%d bytes)", method, loggable(path), len(body))
     if url.path.startswith("/shader-lists"):  # players' shader lists (shader_lists.py)
         answer = shader_lists.handle(server, method, path, headers, body)
         if answer is not None:
@@ -931,12 +1243,15 @@ def handle(server, method, path, headers, body, peer):
         answer = leaderboards.handle(method, path)
         if answer is not None:
             return answer
+    if videos.handles(url.path):  # community videos (videos.py), ahead of /community/
+        return videos.handle(method, path, headers, body,
+                             lambda: is_local_admin(peer, headers), media.source(peer))
     if design_feed.handles(url.path):  # designs on the website (design_feed.py)
         return design_feed.handle(method, path, headers, body,
                                   lambda: is_local_admin(peer, headers))
     if community.handles(url.path):  # community photos (community.py)
         return community.handle(method, path, headers, body,
-                                lambda: is_local_admin(peer, headers))
+                                lambda: is_local_admin(peer, headers), media.source(peer))
     if owners.handles(url.path):  # a player's own photo or design, from the website (owners.py)
         return owners.handle(method, path, headers, body, came_through_proxy(peer, headers))
     if url.path in ("/notify", "/gift", "/broadcast"):

@@ -33,7 +33,7 @@ from forza_live import server as srv
 from forza_live.content import photos
 from forza_live.network import xtsw as x
 from forza_live.network import xtsw_all as A
-from tests.support import decode_png
+from tests.support import DiskTotals, decode_png
 
 try:
     from PIL import Image
@@ -337,8 +337,10 @@ class Base(unittest.TestCase):
         self.server = SimpleNamespace(friends=SimpleNamespace(store=store))
         self.token = mock.patch.object(lsp, "ADMIN_TOKEN", TOKEN)
         self.token.start()
+        self.totals = DiskTotals(with_videos=True)
 
     def tearDown(self):
+        self.totals.check(self)  # every file written or removed was counted (#64)
         self.token.stop()
         limits.configure_proxies()
         lsp.DATA_DIR = self.old_dir
@@ -397,6 +399,8 @@ class Base(unittest.TestCase):
         answer = lsp.handle(self.server, method, path, {k.lower(): v for k, v in (headers or {}).items()},
                             body, peer)
         status, ctype, data = answer[:3]
+        if hasattr(data, "read"):  # a file sent in pieces (media.FileBody): its bytes
+            data = data.read()
         extra = dict(line.split(": ", 1) for line in (answer[3] if len(answer) > 3 else ()))
         return status, ctype, data, extra
 
@@ -606,6 +610,7 @@ class UploadTest(Base):
         size = self.only_photo()[1]["size"]
         self.assertEqual(os.path.getsize(community.image_path(self.only_photo()[0])), size)
         limits.configure(self.dir.name)
+        limits.count()
         self.assertGreaterEqual(limits.usage(), len(data) + size)
         with mock.patch.object(limits, "DISK_CAP", limits.usage() + len(data) + size // 2):
             self.upload(BOB, data)  # the private file fits, its community copy does not
@@ -625,6 +630,20 @@ class ChallengesTest(Base):
             daily = objectives.document(ALICE)["sets"][0]["objectives"][0]
             self.assertEqual((daily["progress"], daily["completed"]), (1, 1))
             self.assertEqual(objectives.document(LEGACY)["sets"][0]["objectives"][0]["progress"], 0)
+
+    def test_a_photo_from_a_converted_world_is_published_but_no_step(self):
+        """core/rooms.py: a player whose game is in a converted world (its room ends in "+anthem"
+        or "+fh2") gets its photo published, but the challenges are Colorado's."""
+        self.addCleanup(setattr, objectives, "ENABLED", objectives.ENABLED)
+        objectives.ENABLED = True
+        self.server.player_world = lambda xuid: ("anthem", 1, "+anthem#TU4") if xuid == ALICE else None
+        big_shot = objectives.objective("photo", "Upload a Big Shot", 1)
+        with mock.patch.object(objectives, "choose", lambda kind, pid, seed=None: [dict(big_shot)]):
+            self.upload(ALICE, make_jpeg())
+            self.assertEqual(self.only_photo()[1]["owner"], ALICE)
+            self.assertEqual(objectives.document(ALICE)["sets"][0]["objectives"][0]["progress"], 0)
+            self.upload(BOB, make_jpeg(), name="PHOTO2")
+            self.assertEqual(objectives.document(BOB)["sets"][0]["objectives"][0]["progress"], 1)
 
 
 class BigShotUploadTest(Base):

@@ -30,13 +30,13 @@ nobody wrote have a new player's defaults (games 0, mu 3, sigma 1, skill 1). Kep
 DATA_DIR/stats.json, at most limits.MAX_PLAYERS players and MAX_VIEWS views each.
 """
 
-import json
 import logging
 import math
 import os
 import struct
 import time
 
+from forza_live.core import bans
 from forza_live.core import limits
 from forza_live.core import durable
 
@@ -144,10 +144,7 @@ class Store:
 
     def save(self):
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = self.path() + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"players": self.players}, f, indent=1)
-        durable.replace(tmp, self.path())
+        durable.write_json(self.path(), {"players": self.players})  # the C encoder (durable)
 
     def view(self, xuid, view, gamertag=None, create=False):
         self.load()
@@ -217,6 +214,8 @@ def write(xuid, gamertag, body, allowed=None, now=None, verified=True):
     if allowed is not None and target not in allowed:
         log.info("stats: %016X wrote for %016X, not in its room: ignored", xuid, target)
         return
+    if bans.refused(xuid, "stats write") or bans.refused(target, "stats written for it"):
+        return  # core/bans.py
     tag = gamertag(target) if callable(gamertag) else gamertag
     for view, props in views:
         view = stored_view(view)
@@ -333,7 +332,10 @@ def ranking(view):
     """XUID hex -> (rank, rating) of everyone with the view, and how many they are."""
     STORE.load()
     rated = []
+    hidden = bans.banned_keys()  # banned players hold no rank (core/bans.py)
     for key, p in STORE.players.items():
+        if key in hidden:
+            continue
         v = p["views"].get(str(view))
         if v is None:
             continue

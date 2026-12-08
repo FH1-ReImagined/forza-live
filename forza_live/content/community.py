@@ -12,7 +12,8 @@ photos hands it here (photo_uploaded), and it becomes a community photo if:
 - the upload was signed with the player's own key (auth, X-Forza-Auth): an older game, or
   one carrying a raw friends key, has its big shots refused as before (photos), and its
   smaller uploads stay private files and nothing more;
-- the player is not on the ban list (DATA_DIR/banned_xuids.json, shared with designs) and
+- the player is not on the ban list (DATA_DIR/banned_xuids.json, core/bans.py: a ban from the
+  whole server) and
   has a gamertag on record;
 - the picture is one this module reads, MIN_SIZE to MAX_SIZE pixels: a 24-bit BMP (the big
   shot), published as a PNG halved down to COPY_MAX_WIDTH (bmp_to_png; not when every tile of it
@@ -22,7 +23,8 @@ photos hands it here (photo_uploaded), and it becomes a community photo if:
 - the player's caps (PER_DAY a day, PER_PLAYER in all) and the server's (PER_HOUR an hour) allow
   it, and the disk quota (limits) has room.
 
-Anything else is simply not published: the game's upload succeeds all the same. The same picture
+Anything else is simply not published: the game's upload succeeds all the same. A movie (the
+game's replay clip, an ASF file) never comes here: videos.py takes it first. The same picture
 (SHA-256 of the published file) from the same player again moves its photo to the newer file
 rather than adding a second one; a picture an operator deleted is not published again.
 
@@ -44,7 +46,9 @@ Public routes, on the title services port (no side effects, never a XUID):
                                 (leaderboards.player_id, salted: never the XUID), so the website
                                 can show a player's items together
   GET /community/img/<id>.png   a live photo (.jpg for a JPEG): nosniff, CSP default-src 'none',
-                                cached for IMAGE_SECONDS; at most IMAGES_PER_MINUTE a minute
+                                cached for IMAGE_SECONDS; at most IMAGES_PER_MINUTE a minute on
+                                the whole server, and each address within its own budget of
+                                requests and bytes (core/media.py); sent in pieces
 
 Operator routes (lsp.is_local_admin: X-Admin-Token in its header, never ?token=, and never
 through the tunnel or a reverse proxy; requests with an Origin header are refused):
@@ -76,6 +80,7 @@ from forza_live.competition import objectives
 from forza_live.content import designs
 from forza_live.core import durable
 from forza_live.core import limits
+from forza_live.core import media
 
 log = logging.getLogger("forza-live")
 
@@ -203,11 +208,14 @@ def _scan_end(data, i):
         return i
 
 
-def clean_jpeg(data):
+def clean_jpeg(data, min_size=None, max_size=None):
     """(cleaned JPEG, width, height) of a JPEG file; BadImage when it is anything else or not one
-    this server publishes. The cleaned file holds SOI, a shortened JFIF APP0 and Adobe APP14 when
-    the file had them, its DQT, DHT and DRI segments, the frame (SOF0 or SOF2) and its scans
-    with their data, and EOI: nothing that is not needed to decode the picture."""
+    this server publishes (min_size to max_size pixels: MIN_SIZE to MAX_SIZE unless given; the
+    videos' posters and frames are smaller). The cleaned file holds SOI, a shortened JFIF APP0
+    and Adobe APP14 when the file had them, its DQT, DHT and DRI segments, the frame (SOF0 or
+    SOF2) and its scans with their data, and EOI: nothing that is not needed to decode the
+    picture."""
+    min_size, max_size = min_size or MIN_SIZE, max_size or MAX_SIZE
     if not isinstance(data, (bytes, bytearray)) or len(data) < 4 or data[:2] != b"\xff\xd8":
         raise BadImage("not a JPEG file")
     data = bytes(data)
@@ -251,7 +259,7 @@ def clean_jpeg(data):
                 raise BadImage("%d-bit samples" % bits)
             if comps not in (1, 3) or len(body) != 6 + 3 * comps:
                 raise BadImage("%d components" % comps)
-            if not (MIN_SIZE[0] <= w <= MAX_SIZE[0] and MIN_SIZE[1] <= h <= MAX_SIZE[1]):
+            if not (min_size[0] <= w <= max_size[0] and min_size[1] <= h <= max_size[1]):
                 raise BadImage("size %dx%d" % (w, h))
             if max(w / h, h / w) > MAX_ASPECT:
                 raise BadImage("aspect ratio %dx%d" % (w, h))
@@ -522,7 +530,7 @@ def drop(pid, why):
     if p is None:
         return None
     try:
-        os.remove(image_path(pid, p.get("type", "jpeg")))
+        limits.remove(image_path(pid, p.get("type", "jpeg")))  # the disk quota gets its bytes back
     except OSError:
         pass
     log.info("community: photo %s (%016X) removed: %s", pid, p["owner"], why)
@@ -636,17 +644,26 @@ SAFE = ("X-Content-Type-Options: nosniff", "Content-Security-Policy: default-src
 
 
 def image_reply(pid, p, headers, cache):
+    """A photo's file as a media.FileBody: the HTTP handler sends it in pieces. Its ETag is the
+    record's SHA-256 of the published file, so nothing is read to answer If-None-Match."""
     kind = p.get("type", "jpeg")
     try:
         with open(image_path(pid, kind), "rb") as src:
-            data = src.read()
+            size = os.fstat(src.fileno()).st_size
     except OSError:
         return reply(404, {"error": "no such photo"})
-    etag = '"%s"' % hashlib.sha256(data).hexdigest()
+    etag = '"%s"' % p["sha256"]
     extra = SAFE + ("ETag: " + etag, "Cache-Control: " + cache)
     if headers.get("if-none-match") == etag:
         return 304, TYPES[kind][1], b"", extra
-    return 200, TYPES[kind][1], data, extra
+    return 200, TYPES[kind][1], media.FileBody(image_path(pid, kind), 0, size), extra
+
+
+def too_many(wait):
+    """429 for an address over its own budget on the media routes (media.Budget): when it may
+    come back, as Retry-After."""
+    return reply(429, {"error": "too many requests from this address, try again in %d s" % wait},
+                 ("Retry-After: %d" % wait,))
 
 
 def image_budget():
@@ -671,9 +688,11 @@ def image_of(path):
     return m.group(1), p
 
 
-def handle(method, path, headers, body, admin):
+def handle(method, path, headers, body, admin, source=None):
     """(status, content type, body, extra headers) for /community/... and /admin/photos...;
-    None for another path. admin(): the request may use the operator's routes."""
+    None for another path. admin(): the request may use the operator's routes. source: the
+    address an image request is counted under (media.source), None for one with no budget of
+    its own."""
     if not handles(path):
         return None
     url = urllib.parse.urlsplit(path)
@@ -688,12 +707,16 @@ def handle(method, path, headers, body, admin):
             return 304, "application/json", b"", extra
         return 200, "application/json", data, extra
     if url.path.startswith("/community/img/"):
+        wait = media.admit(source)  # its own budget first: what that refuses costs nobody else
+        if wait:
+            return too_many(wait)
         found = image_of(url.path[len("/community"):])
         if found is None or not public(found[1], designs.banned_xuids()):
             return reply(404, {"error": "no such photo"})
         if not image_budget():
             return reply(429, {"error": "too many requests, try again in a minute"})
-        return image_reply(*found, headers, "public, max-age=%d" % IMAGE_SECONDS)
+        return media.charge(source, image_reply(*found, headers,
+                                                "public, max-age=%d" % IMAGE_SECONDS))
     return reply(404, {"error": "not found"})
 
 

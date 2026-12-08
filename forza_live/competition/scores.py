@@ -31,8 +31,19 @@ before the tags stay as they are.
 Everything is kept in DATA_DIR/scoreboards.json (the best score of each player on each
 scoreboard, the unranked ones, the 1000 Club medals), DATA_DIR/ghosts/<id>.bin and
 DATA_DIR/ghosts/review/<scoreId>.bin (refused ghosts, kept with their unranked rows).
+
+scoreboards.json is megabytes (26 MB on the public server), so it is not written at every
+change (#67): a change is a line in DATA_DIR/scoreboards.journal, flushed to disk before the
+game is answered (Store.save), and the file is written whole by a thread every FULL_EVERY
+seconds while the journal has changes it lacks (keep_written), and once more as the server
+stops (Store.stop). A start reads the file and then the journal (core/journal.py). The file is
+the JSON it always was, so a previous version of the server reads it; it knows nothing of the
+journal, and after a stop that was not clean it lacks what only the journal held: at most the
+changes of the last FULL_EVERY seconds and of the write under way (docs/operating.md, "Scores
+on disk", has what that costs and the command that folds the journal into the file first).
 """
 
+import asyncio
 import contextvars
 import json
 import logging
@@ -45,7 +56,10 @@ import uuid
 
 from forza_live.competition import ghost as ghostfile
 from forza_live.competition import score_token
+from forza_live.core import bans
+from forza_live.core import journal
 from forza_live.core import limits
+from forza_live.core import rooms
 from forza_live.network import xtsw as x
 from forza_live.network import xtsw_all as A
 from forza_live.core import durable
@@ -106,6 +120,7 @@ SPEED_TRAP_LIMIT_KMH = {
     230: 348.3,   # Rt. 29
 }
 MAX_BOARDS = 4096   # boards on the server (the game has about 160)
+FULL_EVERY = 60.0   # seconds between two writes of the whole of scoreboards.json (keep_written)
 MAX_PENDING_GHOSTS = 4096  # new bests waiting for their ghost (UploadFile follows at once)
 
 # The server that takes a row (--server-id; without it an id made at the first start and kept
@@ -164,9 +179,16 @@ def board_key(kind, sbid, stt):
 
 
 class Store:
-    """Best score per player per scoreboard, and the ghosts."""
+    """Best score per player per scoreboard, and the ghosts.
+
+    boards, unranked and club change through put(), drop() and put_club() only, and a row (or a
+    club entry) is never changed once it is there: a change puts a new one. That is what lets a
+    change be one line of the journal (save), and what lets a thread write the whole file while
+    the event loop goes on (snapshot)."""
 
     def __init__(self):
+        if getattr(self, "journal", None) is not None:
+            self.journal.close()  # configured again: the journal of the folder before
         self.boards = {}       # "type:sbid:stt" -> {xuid hex: entry}
         self.unranked = {}     # the same, of the results kept off the boards (for review)
         # scoreId hex -> (board key, xuid hex, the row it replaced or None): waiting for UploadFile
@@ -174,37 +196,186 @@ class Store:
         self.club = {}         # 1000 Club: xuid hex -> {gamertag, cars: {carId: [thumbprints]}}
         self.next_file = 1
         self.loaded = False
+        self.journal = None    # scoreboards.journal (load)
+        self.changes = {}      # since the last save(), as the journal's line will have them
 
     def path(self):
         return os.path.join(DATA_DIR, "scoreboards.json")
 
     def load(self):
+        """The boards from scoreboards.json and its journal, once. journal.Unreadable when the
+        file is there but cannot be read, nor its .bak, or is damaged and its .bak is there but
+        cannot be read: the server does not start on empty boards. The store is loaded only once this succeeded: a load that raised is made again
+        at the next call, never taken for boards with nothing on them (#70)."""
         if self.loaded:
             return
-        self.loaded = True
-        try:
-            data = durable.load(self.path())
+        self.boards, self.unranked, self.club, self.next_file = {}, {}, {}, 1
+        self.journal = journal.Journal(self.path())
+        data, changes = self.journal.load()
+        if data is not None:
             self.boards = migrate(data.get("boards", {}))
             self.unranked = data.get("unranked", {})
             self.club = data.get("club1000", {})
-            # Entries put back by hand after the 2026-10-27 outage had no "xuid".
-            for key, entry in self.club.items():
-                entry.setdefault("xuid", key)
             self.next_file = data.get("nextFileId", 1)
-        except (OSError, ValueError):
-            return
+        skipped = 0
+        for change in changes:
+            try:
+                self.apply(change)
+            except (AttributeError, KeyError, TypeError, ValueError):
+                skipped += 1
+        if changes:
+            log.log(logging.WARNING if skipped else logging.INFO,
+                    "scoreboards: %d changes from %s on top of %s%s", len(changes) - skipped,
+                    os.path.basename(self.journal.name), os.path.basename(self.path()),
+                    ", %d that cannot be read skipped" % skipped if skipped else "")
+        # Entries put back by hand after the 2026-10-27 outage had no "xuid".
+        for key, entry in self.club.items():
+            entry.setdefault("xuid", key)
         # Speeds kept before the limits (or by --no-trap-limits) would otherwise stay the
         # players' bests and block their real ones (#349).
-        if drop_impossible_speeds(self.boards):
-            self.save()
+        for key, xuid in drop_impossible_speeds(self.boards):
+            self.changes.setdefault("boards", {}).setdefault(key, {})[xuid] = None
+        self.loaded = True
+        self.save()
+
+    def apply(self, change):
+        """A line of the journal on the tables. It has the file's own names, with only what
+        changed: {"boards" or "unranked": {board: {xuid: row, or null for a row that went}},
+        "club1000": {xuid: entry or null}, "nextFileId": n}. Applied twice, or on a file that
+        already has it, it changes nothing."""
+        for table in ("boards", "unranked"):
+            for key, rows in change.get(table, {}).items():
+                for xuid, row in rows.items():
+                    self._set(table, key, xuid, row)
+        for xuid, entry in change.get("club1000", {}).items():
+            if entry is None:
+                self.club.pop(xuid, None)
+            else:
+                self.club[xuid] = entry
+        self.next_file = int(change.get("nextFileId", self.next_file))
+
+    def _set(self, table, key, xuid, row):
+        boards = getattr(self, table)
+        if row is not None:
+            boards.setdefault(key, {})[xuid] = row
+        elif key in boards:
+            boards[key].pop(xuid, None)
+            if not boards[key]:
+                del boards[key]
+
+    def put(self, table, key, xuid, row):
+        """The player's row on a board (table "boards") or kept off it ("unranked"): in memory
+        now, on disk at the next save(). The row is not to be changed afterwards."""
+        self.load()
+        self._set(table, key, xuid, row)
+        self.changes.setdefault(table, {}).setdefault(key, {})[xuid] = row
+
+    def drop(self, table, key, xuid):
+        """The player's row goes, and the board with its last row."""
+        self.put(table, key, xuid, None)
+
+    def put_club(self, xuid, entry):
+        """The player's 1000 Club entry: as put()."""
+        self.load()
+        self.club[xuid] = entry
+        self.changes.setdefault("club1000", {})[xuid] = entry
+
+    def new_file(self):
+        """The id of the next ghost file."""
+        self.load()
+        file_id = self.next_file
+        self.next_file += 1
+        self.changes["nextFileId"] = self.next_file
+        return file_id
 
     def save(self):
+        """The changes since the last save, on disk when this returns: one line appended to the
+        journal and flushed, milliseconds whatever the boards' size. OSError when they could
+        not be written: they stay in memory and go with the next save."""
+        if not self.changes:
+            return
         os.makedirs(DATA_DIR, exist_ok=True)
-        tmp = self.path() + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"boards": self.boards, "unranked": self.unranked, "club1000": self.club,
-                       "nextFileId": self.next_file}, f, indent=1)
-        durable.replace(tmp, self.path())
+        self.journal.append(self.changes)
+        self.changes = {}
+
+    def snapshot(self):
+        """What a write of the whole file needs, taken on the event loop in a millisecond or two
+        for 50,000 rows: the journal, the place in it, and a copy of the tables down to the
+        rows. The rows are not copied: they never change (put), so the thread that writes them
+        reads nothing the loop is changing."""
+        self.load()
+        return self.journal, self.journal.mark(), {
+            "boards": {key: dict(board) for key, board in self.boards.items()},
+            "unranked": {key: dict(board) for key, board in self.unranked.items()},
+            "club1000": dict(self.club), "nextFileId": self.next_file}
+
+    def write(self, snapshot=None, stopping=False):
+        """scoreboards.json written whole and flushed, its journal cut back to what the file
+        before it lacked (journal.checkpoint). The slow one, a thread's work (keep_written): on
+        an event loop it runs only as the server stops. Without a snapshot it takes one, which
+        is right only where nothing changes the boards meanwhile (the stop, a tool, a test)."""
+        if not stopping:
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                pass
+            else:
+                raise RuntimeError("Store.write() writes the whole of scoreboards.json: run it "
+                                   "in a thread (asyncio.to_thread), never on the event loop")
+        beside, mark, tables = snapshot or self.snapshot()
+        os.makedirs(os.path.dirname(beside.path) or ".", exist_ok=True)
+        return beside.checkpoint(mark, lambda f: dump(f, tables))
+
+    def stop(self):
+        """The server is stopping: scoreboards.json gets what only its journal had, so the file
+        alone is complete (all a previous version of the server reads). The log says which it
+        was, in one line that ends with what the boards hold (what was read, for the command
+        that folds the journal into the file): written, nothing to write, or not written (the
+        journal then has what it lacks, unless it could not take the last changes either)."""
+        if not self.loaded:
+            return
+        name = os.path.basename(self.path())
+        try:
+            self.save()
+            unsaved = None
+        except OSError as e:
+            unsaved = e  # still in memory: the whole file takes them, if it can be written
+        if unsaved is None and not self.journal.behind():
+            if self.journal.base not in (journal.NO_FILE, journal.UNREADABLE):
+                log.info("scoreboards: nothing to write at the stop: %s has every change: %s",
+                         name, self.held())
+            else:  # a wrong folder for the command of docs/operating.md looks like this
+                log.info("scoreboards: %s, and no journal to apply: nothing was read, nothing to "
+                         "write at the stop", ("no %s in %s" if self.journal.base == journal.NO_FILE
+                                               else "%s in %s could not be read")
+                         % (name, os.path.abspath(DATA_DIR)))
+            return
+        began = time.monotonic()
+        try:
+            written = self.write(stopping=True)
+        except OSError as e:
+            if unsaved is None:
+                log.warning("scoreboards: %s not written at the stop (%s); its journal has every "
+                            "change", self.path(), e)
+            else:
+                log.warning("scoreboards: %s not written at the stop (%s), and the last changes "
+                            "could not be added to its journal either (%s): those are lost, the "
+                            "journal keeps the changes before them", self.path(), e, unsaved)
+            return
+        if written:
+            log.info("scoreboards: %s written whole at the stop in %.2f s: it has every change: "
+                     "%s", name, time.monotonic() - began, self.held())
+
+    def held(self):
+        """What the boards hold, for the log: "2 boards, 40 rows, 1 unranked row, 3 players in
+        the 1000 Club"."""
+        def count(n, one, many):
+            return "%d %s" % (n, one if n == 1 else many)
+        return ", ".join((
+            count(len(self.boards), "board", "boards"),
+            count(sum(len(b) for b in self.boards.values()), "row", "rows"),
+            count(sum(len(b) for b in self.unranked.values()), "unranked row", "unranked rows"),
+            count(len(self.club), "player", "players") + " in the 1000 Club"))
 
     def board(self, kind, sbid, stt, create=False):
         """A board's entries by player: {} for a board nobody is on, or with create the
@@ -218,11 +389,67 @@ class Store:
         return self.boards[key] if create else self.boards.get(key, {})
 
     def ranked(self, kind, sbid, stt):
-        """The board's entries, best first."""
-        entries = list(self.board(kind, sbid, stt).values())
+        """The board's entries, best first, without banned players' rows (core/bans.py: kept,
+        shown again when the ban is lifted)."""
+        entries = bans.visible(self.board(kind, sbid, stt).values())
         bigger = kind in BIGGER_IS_BETTER
         entries.sort(key=lambda e: (-e["score"] if bigger else e["score"], e["submitted"]))
         return entries, bigger
+
+
+# scoreboards.json: its tables, and how deep their rows are.
+LAYOUT = (("boards", 2), ("unranked", 2), ("club1000", 1), ("nextFileId", 0))
+
+
+def dump(f, tables):
+    """The tables as scoreboards.json, to the text file f: plain JSON, as json.dump gave with
+    an indent down to the rows, and a row to a line. Each row is one call of the C encoder: the
+    whole file in one call would hold the interpreter that long (and the event loop with it,
+    thread or not), and json.dump with an indent is two and a half times the work."""
+    def rows(table, pad):
+        return ",\n".join("%s%s: %s" % (pad, json.dumps(str(key)), json.dumps(row))
+                          for key, row in table.items())
+
+    def block(table, pad, inside):
+        return "{\n%s\n%s}" % (inside(table, pad + " "), pad) if table else "{}"
+
+    f.write("{")
+    for n, (name, depth) in enumerate(LAYOUT):
+        f.write("%s\n %s: " % ("," if n else "", json.dumps(name)))
+        if depth == 0:
+            f.write(json.dumps(tables[name]))
+        elif depth == 1:
+            f.write(block(tables[name], " ", rows))
+        else:
+            f.write("{")
+            for m, (key, board) in enumerate(tables[name].items()):
+                f.write("%s\n  %s: %s" % ("," if m else "", json.dumps(str(key)),
+                                         block(board, "  ", rows)))
+            f.write("\n }" if tables[name] else "}")
+    f.write("\n}\n")
+
+
+async def keep_written(every=None):
+    """The server's task: every FULL_EVERY seconds, when the journal has changes that
+    scoreboards.json lacks, the file is written whole by a thread from a snapshot taken here.
+    A write that fails is logged and made again at the next round; nothing is lost meanwhile,
+    the journal has every change."""
+    while True:
+        await asyncio.sleep(FULL_EVERY if every is None else every)
+        store = STORE
+        if not store.loaded or not store.journal.behind():
+            continue
+        began = time.monotonic()
+        try:
+            snapshot = store.snapshot()
+            written = await asyncio.to_thread(store.write, snapshot)
+        except Exception:
+            log.exception("scoreboards: writing %s failed; the journal keeps every change",
+                          store.path())
+            continue
+        if written:
+            log.info("scoreboards: %s written whole in %.2f s, off the event loop",
+                     os.path.basename(store.path()), time.monotonic() - began)
 
 
 def migrate(boards):
@@ -242,16 +469,60 @@ def migrate(boards):
 
 
 STORE = Store()
+# Called with the XUID of each result a signed-in player's call gets on the boards (a speed trap,
+# speed zone, event time or 1000 Club medal, a best or not): lsp.first_score keeps firstScore in
+# the player's record, which the website's accounts service reads.
+SCORED = None
 
 
-def configure(data_dir, server=None):
-    global DATA_DIR, SERVER_ID, _server_id
+def configure(data_dir, server=None, scored=None):
+    global DATA_DIR, SERVER_ID, SCORED, _server_id
     DATA_DIR = data_dir
     if server is not None:
         SERVER_ID = server
+    SCORED = scored
     _server_id = None
     STORE.__init__()
     score_token.configure()
+
+
+def scored(xuid):
+    """The SCORED hook: a failure there (a full disk, the players folder) is logged and never
+    fails the result itself."""
+    if SCORED is not None and not rooms.call_world():  # a converted world's: not Colorado's
+        try:
+            SCORED(xuid)
+        except Exception as e:  # noqa: BLE001 - the score counts whatever the hook does
+            log.warning("title: firstScore of %016X not kept: %s", xuid, e)
+
+
+def first_results():
+    """{XUID hex: the time of its earliest kept result} for every player with a row on a board or
+    a 1000 Club medal: what a player had before the server kept firstScore (lsp.backfill_first_scores).
+    Also the unranked rows of unverified callers (reason "unverified": a game from before signed
+    requests): the link itself is signed by the XUID's bound key, so a row is no proof of who drove
+    it either way. Not the rows kept off for a too-fast time ("start: ...") or a refused ghost
+    ("ghost: ..."), and implausible speeds are never kept."""
+    STORE.load()
+    out = {}
+
+    def add(key, at):
+        at = at if isinstance(at, (int, float)) and not isinstance(at, bool) and at > 0 else 0
+        if key not in out or (at and (not out[key] or at < out[key])):
+            out[key] = int(at)
+
+    for board in STORE.boards.values():
+        for key, e in board.items():
+            if isinstance(e, dict):
+                add(key, e.get("submitted"))
+    for board in STORE.unranked.values():
+        for key, e in board.items():
+            if isinstance(e, dict) and e.get("unranked") == "unverified":
+                add(key, e.get("submitted"))
+    for key, e in STORE.club.items():
+        if isinstance(e, dict) and isinstance(e.get("cars"), dict) and club_medals(e):
+            add(e.get("xuid", key), e.get("submitted"))
+    return out
 
 
 def better(new, old, bigger):
@@ -292,8 +563,8 @@ def implausible_speed(xuid, kind, sbid, score):
 def drop_impossible_speeds(boards):
     """Removes the kept speeds a submission would not be kept with now (speed_over_limit,
     enforced): the store's scores from before the limits, or kept with --no-trap-limits.
-    Logs each one; returns how many went."""
-    removed = 0
+    Logs each one; returns those that went, as (board key, xuid hex)."""
+    removed = []
     for key in list(boards):
         try:
             kind, sbid = (int(p) for p in key.split(":")[:2])
@@ -306,7 +577,7 @@ def drop_impossible_speeds(boards):
             if over is None or not over[1]:
                 continue
             del board[xuid_hex]
-            removed += 1
+            removed.append((key, xuid_hex))
             log.warning("title: scoreboards: removed %s's %.1f km/h from board %d type %d, above "
                         "%.1f km/h", public_id(xuid_hex), score * 3.6, sbid, kind,
                         over[0])
@@ -337,7 +608,7 @@ def unrank(key, entry, reason, ghost=None):
     if review is None:
         if len(STORE.unranked) >= MAX_BOARDS:
             return False
-        review = STORE.unranked[key] = {}
+        review = {}
     old = review.get(entry["xuid"])
     if old and not better(entry["score"], old["score"], int(key.split(":")[0]) in BIGGER_IS_BETTER):
         return False
@@ -350,13 +621,18 @@ def unrank(key, entry, reason, ghost=None):
     if ghost and len(ghost) <= GHOST_MAX:
         try:
             limits.accept(len(ghost))
-            os.makedirs(os.path.dirname(review_ghost_path(entry["scoreId"])), exist_ok=True)
-            with open(review_ghost_path(entry["scoreId"]), "wb") as f:
-                f.write(ghost)
+            try:
+                os.makedirs(os.path.dirname(review_ghost_path(entry["scoreId"])), exist_ok=True)
+                limits.replacing(review_ghost_path(entry["scoreId"]))
+                with open(review_ghost_path(entry["scoreId"]), "wb") as f:
+                    f.write(ghost)
+            except OSError:
+                limits.release(len(ghost))  # not written: not counted
+                raise
             entry["reviewGhost"] = True
         except (OSError, ValueError) as e:
             log.info("title: refused ghost of score %s not kept: %s", entry["scoreId"], e)
-    review[entry["xuid"]] = entry
+    STORE.put("unranked", key, entry["xuid"], entry)
     return True
 
 
@@ -415,6 +691,8 @@ def submit(xuid, gamertag, kind, data, extra=None):
              " passed %d" % extra if extra is not None else "",
              (" build %s" % build if build else "") + ("" if trusted else " (unverified)"))
     nothing = x.reply(x.ScoreboardSubmitScore_Results, {"scoreId": score_id, "uploadFiles": False})
+    if bans.refused(xuid, "score"):  # core/bans.py (lsp.service_call refuses the call first)
+        return nothing
     if implausible_speed(xuid, kind, sbid, score):
         return nothing
     # Online races submit board -1 (type 4, the XP of the game): not kept.
@@ -453,6 +731,7 @@ def submit(xuid, gamertag, kind, data, extra=None):
         log.warning("title: score token: board %s, player %s, score %.3f: %s; ranked "
                     "(--score-tokens log)", board_key(kind, sbid, stt), public_id(xuid), score,
                     problem if problem == "no start" else "too fast, " + problem)
+    scored(xuid)
     board = STORE.board(kind, sbid, stt, create=True)
     if board is None:
         return nothing
@@ -462,7 +741,7 @@ def submit(xuid, gamertag, kind, data, extra=None):
         return nothing
     if not old and len(board) >= limits.MAX_PLAYERS:
         return nothing
-    board[key] = entry
+    STORE.put("boards", board_key(kind, sbid, stt), key, entry)
     ghost = kind in GHOST_TYPES
     if ghost:
         # The row it replaces stays (with its ghost) until the new one's ghost passes: a refused
@@ -492,7 +771,7 @@ def review_ghost_path(score_id):
 
 def remove_ghost(file_id):
     try:
-        os.remove(ghost_path(file_id))
+        limits.remove(ghost_path(file_id))  # the disk quota gets its bytes back
     except OSError:
         pass
 
@@ -500,9 +779,23 @@ def remove_ghost(file_id):
 def remove_review_ghost(entry):
     if entry.get("reviewGhost") and re.fullmatch(r"[0-9a-f]{32}", entry.get("scoreId", "")):
         try:
-            os.remove(review_ghost_path(entry["scoreId"]))
+            limits.remove(review_ghost_path(entry["scoreId"]))
         except OSError:
             pass
+
+
+def write_ghost(file_id, kept, accepted):
+    """A checked ghost's file. accepted: the bytes limits.accept counted for it (the upload,
+    which is larger than what is kept of it), or 0 for one that was not asked about (a ghost
+    put back on the board from review): the disk quota's total ends up with the file's size."""
+    os.makedirs(os.path.dirname(ghost_path(file_id)), exist_ok=True)
+    limits.replacing(ghost_path(file_id))
+    with open(ghost_path(file_id), "wb") as f:
+        f.write(kept)
+    if accepted >= len(kept):
+        limits.release(accepted - len(kept))
+    else:
+        limits.wrote(len(kept) - accepted)
 
 
 def upload_file(xuid, body):
@@ -514,6 +807,8 @@ def upload_file(xuid, body):
     sid = params["scoreId"].hex()
     data = params["data"]
     found = STORE.ghosts.get(sid)
+    if bans.refused(xuid, "ghost"):
+        return x.reply()
     if not found or found[1] != "%016X" % xuid:
         log.info("title: UploadFile %016X: unknown score %s (%d bytes)", xuid, sid, len(data))
         return x.reply()
@@ -532,12 +827,7 @@ def upload_file(xuid, body):
                 remove_ghost(previous["ghostFileId"])
             raise
     else:
-        if previous:
-            board[player] = previous
-        else:
-            del board[player]
-            if not board:
-                del STORE.boards[key]
+        STORE.put("boards", key, player, previous)  # the row before it is back, or none
         unrank(key, entry, "ghost: " + problem, data)
         STORE.save()
         log.warning("title: ghost from %016X for board %s refused (%d bytes): %s; the score "
@@ -546,12 +836,9 @@ def upload_file(xuid, body):
         return x.failure(2, "ghost refused: " + problem)
     if previous and previous.get("ghostFileId", -1) >= 0:
         remove_ghost(previous["ghostFileId"])
-    file_id = STORE.next_file
-    STORE.next_file += 1
-    os.makedirs(os.path.dirname(ghost_path(file_id)), exist_ok=True)
-    with open(ghost_path(file_id), "wb") as f:
-        f.write(kept)
-    entry["ghostFileId"] = file_id
+    file_id = STORE.new_file()
+    write_ghost(file_id, kept, len(data))
+    STORE.put("boards", key, player, dict(entry, ghostFileId=file_id))
     STORE.save()
     log.info("title: ghost %d from %016X for board %s (%d bytes, %d kept)", file_id, xuid, key,
              len(data), len(kept))
@@ -626,24 +913,32 @@ def challenge_completed(gamertag_of):
         p, _ = x.decode(A.ForzaChallengeChallengeCompleted_Params, body)
         car, thumb = p["carId"], p["challengeThumbprint"]
         trusted, build = source()
+        if bans.refused(xuid, "1000 Club medal"):
+            return x.reply()
         if not trusted:  # the board is for players signed in here
             log.info("title: 1000 Club %016X: challenge %08X in car %d from an unverified caller: "
                      "not counted", xuid, thumb, car)
             return x.reply()
         from forza_live.competition import objectives  # it imports this module
         objectives.medal(xuid, car, thumb)  # daily and weekly challenges
+        if car != 0:
+            scored(xuid)
         STORE.load()
         key = "%016X" % xuid
-        entry = STORE.club.setdefault(key, {"xuid": key, "cars": {}})
-        entry["gamertag"] = gamertag_of(xuid)
+        kept = STORE.club.get(key)
+        # a copy: the entry that is kept never changes (Store)
+        entry = dict(kept or {"xuid": key, "cars": {}}, gamertag=gamertag_of(xuid))
         cars = entry["cars"]
         done = cars.get(str(car), [])
         new = thumb not in done and car != 0 and len(done) < CLUB_MAX_PER_CAR and \
             (str(car) in cars or len(cars) < CLUB_MAX_CARS)
         if new:
-            cars[str(car)] = done + [thumb]
-            entry.update(carId=car, submitted=int(time.time()), server=server_id(), build=build,
+            entry.update(cars={**cars, str(car): done + [thumb]}, carId=car,
+                         submitted=int(time.time()), server=server_id(), build=build,
                          verified=True)  # only signed-in players' medals count
+        if entry != kept:
+            STORE.put_club(key, entry)  # a new name alone is saved with the next change
+        if new:
             STORE.save()
         log.info("title: 1000 Club %016X '%s': challenge %08X in car %d%s, %d medals", xuid,
                  entry["gamertag"], thumb, car, "" if new else " (already counted)",
@@ -661,7 +956,7 @@ def club_entries():
     first on a tie)."""
     STORE.load()
     out = []
-    for e in STORE.club.values():
+    for e in bans.visible(STORE.club.values()):
         medals = club_medals(e)
         if medals:
             out.append({"xuid": e["xuid"], "gamertag": e.get("gamertag", e["xuid"]),
@@ -687,8 +982,9 @@ def club_only(entries, xuid):
 
 def get_rows(xuid, body):
     p, _ = x.decode(x.ScoreboardGetRows_Params, body)
-    if p["type"] == SPEED_ZONE and p["view"] == FRIENDS_AND_CLUB:
+    if p["type"] == SPEED_ZONE and p["view"] == FRIENDS_AND_CLUB and not rooms.call_world():
         # A speed zone's HUD board, fetched as the car enters it: the zone's start (score_token).
+        # Not a converted world's zone (core/rooms.py): its results are not taken.
         score_token.start(xuid, p["type"], p["gameScoreboardId"], p["isServerTimeTrial"],
                           source()[0])
     if p["type"] == ONLINE_XP_TYPE:
@@ -788,7 +1084,7 @@ def rollup_entries(event_type, pivot):
     for key, board in STORE.boards.items():
         if not in_rollup(key, event_type, pivot):
             continue
-        for e in board.values():
+        for e in bans.visible(board.values()):
             p = players.setdefault(e["xuid"], dict(e, score=0.0, boards=0))
             p["boards"] += 1
             p["score"] += e["score"]
@@ -802,9 +1098,12 @@ def online_xp_entries():
     """Every player by online XP (their profile's onlineXP, kept from UpdateAll)."""
     folder = os.path.join(DATA_DIR, "players")
     out = []
+    hidden = bans.banned_keys()
     for name in sorted(os.listdir(folder)) if os.path.isdir(folder) else []:
         if not name.endswith(".json"):
             continue  # .bak copies (durable) and leftovers
+        if name[:16].upper() in hidden:
+            continue
         try:
             record = durable.load(os.path.join(folder, name))
         except (OSError, ValueError):
@@ -892,9 +1191,11 @@ def get_best_scores(xuid, body):
     time that beats it (FH1 #569): answering the board's record kept every slower time, and the
     player, off the board."""
     p, _ = x.decode(x.ScoreboardGetBestScores_Params, body)
-    # The event's race is loading: its start, for the result that follows (score_token).
-    score_token.start(xuid, p["scoreType"], p["gameScoreboardId"], p["isServerTimeTrial"],
-                      source()[0])
+    # The event's race is loading: its start, for the result that follows (score_token). Not a
+    # converted world's race (core/rooms.py): its results are not taken.
+    if not rooms.call_world():
+        score_token.start(xuid, p["scoreType"], p["gameScoreboardId"], p["isServerTimeTrial"],
+                          source()[0])
     best = own_best(xuid, p["scoreType"], p["gameScoreboardId"], p["isServerTimeTrial"])
     log.info("title: GetBestScores %016X board %d type %d car %d class %d: %s", xuid,
              p["gameScoreboardId"], p["scoreType"], p["carId"], p["carClassId"],
@@ -1062,11 +1363,8 @@ def read_file(path):
 
 def take_off_board(key, entry):
     """Removes a ranked row (and a pending ghost of it); returns its ghost's bytes."""
-    board = STORE.boards.get(key, {})
-    if board.get(entry["xuid"]) is entry:
-        del board[entry["xuid"]]
-        if not board:
-            del STORE.boards[key]
+    if STORE.boards.get(key, {}).get(entry["xuid"]) is entry:
+        STORE.drop("boards", key, entry["xuid"])
     STORE.ghosts.pop(entry.get("scoreId"), None)
     data = None
     if entry.get("ghostFileId", -1) >= 0:
@@ -1090,9 +1388,7 @@ def admin_change(action, key, where, entry):
         bigger = int(key.split(":")[0]) in BIGGER_IS_BETTER
         if old and not better(entry["score"], old["score"], bigger):
             return False
-        del STORE.unranked[key][entry["xuid"]]
-        if not STORE.unranked[key]:
-            del STORE.unranked[key]
+        STORE.drop("unranked", key, entry["xuid"])
         data = read_file(review_ghost_path(entry["scoreId"])) if entry.get("reviewGhost") else None
         remove_review_ghost(entry)
         if old:
@@ -1102,20 +1398,15 @@ def admin_change(action, key, where, entry):
         problem, kept = ghostfile.check(data, row["score"], row["carId"], tracks_of(key)) \
             if data is not None else ("none", None)
         if problem is None:
-            row["ghostFileId"] = STORE.next_file
-            STORE.next_file += 1
-            os.makedirs(os.path.dirname(ghost_path(row["ghostFileId"])), exist_ok=True)
-            with open(ghost_path(row["ghostFileId"]), "wb") as f:
-                f.write(kept)
-        board[entry["xuid"]] = row
+            row["ghostFileId"] = STORE.new_file()
+            write_ghost(row["ghostFileId"], kept, 0)  # its review copy went just above
+        STORE.put("boards", key, entry["xuid"], row)
         return True
     if action == "delete":
         if where == "ranked":
             take_off_board(key, entry)
         else:
-            del STORE.unranked[key][entry["xuid"]]
-            if not STORE.unranked[key]:
-                del STORE.unranked[key]
+            STORE.drop("unranked", key, entry["xuid"])
             remove_review_ghost(entry)
         return True
     return False
