@@ -130,8 +130,8 @@ HOPPERS = [
     # last, so the other rows keep their places
     {"id": COOP_HOPPER, "name": "Co-op Festival",
      "description": "A Horizon World with your friends only. Its host starts festival events "
-                    "for everyone in it: an event's Details on the map, then SELECT, or "
-                    "/event FR05 in World chat.",
+                    "for everyone in it: type /event FR05 in World chat, or on Title Update 4 "
+                    "pick an event's Details on the map, then SELECT.",
      "playerCount": 8, "allowVoteToSkip": False, "allowVoteToKick": False,
      "shouldVoteCarClassBeforeLaunch": False, "intermissionTimeMs": 5000},
 ]
