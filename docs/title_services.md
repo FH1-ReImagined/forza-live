@@ -211,9 +211,10 @@ playlist's search settings into its online game object when the playlist is pick
 (`+2016` min players to launch, `+2020`/`+2024` the intermission times).
 
 `--world-free-roam-rivals 2` adds two CPU rivals to the built-in Horizon World
-free-roam round. The default is 0. The game manages the rivals as shared CPU
-players in the session, so they occupy two of its player slots when both are
-present. This setting applies only to the built-in Horizon World round.
+free-roam round. The default is 0 and supported counts are 0 through 4.
+The game manages the rivals as shared CPU players in the session, so each
+active rival occupies one of the eight player slots. This setting applies
+only to the built-in Horizon World round.
 A custom `hoppers/3.xml` still controls its own `MaxAIPlayers`.
 
 `GetGameOptions` returns `gameOptionsXml`: the round's options in the format of the game's

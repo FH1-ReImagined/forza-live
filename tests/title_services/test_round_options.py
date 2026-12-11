@@ -24,10 +24,13 @@ class RoundOptionsTest(unittest.TestCase):
     def test_shared_roam_rivals_are_opt_in_and_horizon_world_only(self):
         with patch.object(lsp, "WORLD_FREE_ROAM_RIVALS", 0):
             self.assertEqual(ET.fromstring(lsp.default_round_xml(3, 0)).get("MaxAIPlayers"), "0")
-        with patch.object(lsp, "WORLD_FREE_ROAM_RIVALS", 2):
-            for hopper, expected in ((lsp.WORLD_HOPPER, "2"), (lsp.COOP_HOPPER, "0"), (1, "0")):
-                xml = lsp.default_round_xml(hopper, 0)
-                self.assertEqual(ET.fromstring(xml).get("MaxAIPlayers"), expected)
+        for count in (2, 4):
+            with patch.object(lsp, "WORLD_FREE_ROAM_RIVALS", count):
+                for hopper, expected in ((lsp.WORLD_HOPPER, str(count)), (lsp.COOP_HOPPER, "0"), (1, "0")):
+                    xml = lsp.default_round_xml(hopper, 0)
+                    options = ET.fromstring(xml)
+                    self.assertEqual(options.get("MaxAIPlayers"), expected)
+                    self.assertEqual(options.get("MaxPlayers"), "8")
 
     def test_races_keep_their_class(self):
         for n in range(4):
