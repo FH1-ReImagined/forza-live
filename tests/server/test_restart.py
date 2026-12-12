@@ -142,6 +142,24 @@ class RestartTest(unittest.TestCase):
         (host, humans), = server.world_sessions().values()
         self.assertEqual((host.name, humans), ("player B", 2))
 
+    def test_restart_skips_old_cut_records_until_the_game_republishes(self):
+        self.join(self.server, "A")
+        owner = self.server.by_addr[self.addr["A"]]
+        # The previous server saved only the first 1300 bytes of this 1302-byte record.
+        rec = (record(b"WORLD001")[:srv.SESSION_INFO_SIZE + 4] + bytes([18]) + bytes(18 * 13)
+               + struct.pack(">BH", 0, 1000) + bytes(1000))
+        owner.match = owner.standby = (KEY, rec[:1300], time.monotonic())
+        owner.standby_host = True
+        server = self.restart()
+        restored = server.by_addr[self.addr["A"]]
+        self.assertIsNone(restored.match)
+        self.assertIsNone(restored.standby)
+        self.assertFalse(restored.standby_host)
+        server.datagram_received(packet(srv.MATCH_PUBLISH, struct.pack(">BI", 1, KEY) + rec),
+                                 self.addr["A"])
+        self.assertEqual(restored.match[1], rec)
+        self.assertEqual(self.restart().by_addr[self.addr["A"]].match[1], rec)
+
     def test_old_state_ignored(self):
         self.join(self.server, "A")
         self.server.save_state()
