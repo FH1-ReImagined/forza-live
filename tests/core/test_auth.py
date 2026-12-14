@@ -146,7 +146,7 @@ class SchemeTest(unittest.TestCase):
         self.assertEqual(auth.mod_names(" B,a ,,a "), ("a", "b"))
         self.assertEqual(auth.mod_names(""), ())
         self.assertEqual(auth.mod_names(None), ())
-        self.assertEqual(auth.mod_names("m" * (auth.MAX_MODS + 1)), ())
+        self.assertEqual(auth.mod_names("m" * (auth.MAX_MODS + 1)), (auth.UNREADABLE_MODS,))
         v1 = {auth.HEADER: auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b""),
               auth.MODS_HEADER: "drag-tires"}
         self.assertEqual(auth.signed_mods(v1), ())  # not signed: not the player's

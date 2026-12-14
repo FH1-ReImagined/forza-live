@@ -57,6 +57,7 @@ import uuid
 
 from forza_live.competition import ghost as ghostfile
 from forza_live.competition import score_token
+from forza_live.core import auth
 from forza_live.core import bans
 from forza_live.core import journal
 from forza_live.core import limits
@@ -135,8 +136,9 @@ _mods = contextvars.ContextVar("score_mods", default=())
 # Gameplay mods whose results stay off the ranked boards (kept unranked, the reason "mod: <name>"):
 # a call signed V2 names the mods that are on (auth.py). drag-tires: the launcher's drag tire for
 # every car (ForzaHorizon1-ReImagined #924), more grip off the line and a lower PI, which a row
-# (car, class, PI, assists) does not show.
-UNRANKED_MODS = frozenset({"drag-tires"})
+# (car, class, PI, assists) does not show. auth.UNREADABLE_MODS: a signed value too long to read,
+# which may name one of them.
+UNRANKED_MODS = frozenset({"drag-tires", auth.UNREADABLE_MODS})
 ID_CHARS = re.compile(r"[^A-Za-z0-9._+/-]")
 
 
@@ -661,14 +663,18 @@ def own_entry(xuid, kind, sbid, stt, trusted=None):
         its ranked row (from before the tags, or from when it was signed in) and its unranked
         one: a slower time is not submitted again. Its unranked best is shown to it alone (its
         best, its own Rivals target), never in a board, another player's rival, a rollup or the
-        public JSON."""
+        public JSON. A signed-in caller with a mod on takes only an unranked row kept for a mod:
+        one kept for another reason (a refused ghost, an operator, the start check) is not its
+        modded best."""
     if trusted is None:
         trusted = source()[0]
     key = "%016X" % xuid
     bigger = kind in BIGGER_IS_BETTER
     rows = [STORE.board(kind, sbid, stt).get(key)]
     if not trusted or unranked_mod():
-        rows.append(STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key))
+        row = STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key)
+        if row and (not trusted or row.get("unranked", "").startswith("mod: ")):
+            rows.append(row)
     best = None
     for e in rows:
         if e and (best is None or better(e["score"], best["score"], bigger)):
@@ -737,7 +743,14 @@ def submit(xuid, gamertag, kind, data, extra=None):
         return nothing
     if mod:
         # The player's game says a gameplay mod is on (signed V2): the boards are for the game
-        # as it is.
+        # as it is. A row kept for review for another reason (a refused ghost, an operator, the
+        # start check) stays: a modded result does not replace it.
+        STORE.load()
+        review = STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key)
+        if review and not review.get("unranked", "").startswith("mod: "):
+            log.info("title: score %016X: mod %s on, not kept (a row of its own is kept for "
+                     "review: %s)", xuid, mod, review.get("unranked"))
+            return nothing
         if unrank(board_key(kind, sbid, stt), entry, "mod: " + mod):
             STORE.save()
             log.info("title: score %016X: mod %s on, kept unranked", xuid, mod)
@@ -943,6 +956,11 @@ def challenge_completed(gamertag_of):
         if not trusted:  # the board is for players signed in here
             log.info("title: 1000 Club %016X: challenge %08X in car %d from an unverified caller: "
                      "not counted", xuid, thumb, car)
+            return x.reply()
+        mod = unranked_mod()
+        if mod:  # the board, and the challenges' medal step, are for the game as it is
+            log.info("title: 1000 Club %016X: challenge %08X in car %d with mod %s on: not "
+                     "counted", xuid, thumb, car, mod)
             return x.reply()
         from forza_live.competition import objectives  # it imports this module
         objectives.medal(xuid, car, thumb)  # daily and weekly challenges

@@ -74,7 +74,9 @@ be found (FH1 #517). With gameplay mods on (the game's `live_mods`, set by ReIma
 `0x10`, the game signs `FORZA-ED25519-V2` instead: the same string with one more line, the value
 of `X-Forza-Mods: <names, sorted, comma separated>`, which it sends too. This server takes both,
 and keeps the results of a V2 call that names a mod of `scores.UNRANKED_MODS` off the ranked
-boards (unranked, reason `mod: <name>`). An `X-Forza-Mods` without a V2 signature is ignored.
+boards (unranked, reason `mod: <name>`; a value longer than 128 characters counts as the mod
+`<unreadable>`). Such a call tells no rival, adds no 1000 Club medal and moves no daily or weekly
+challenge. An `X-Forza-Mods` without a V2 signature is ignored.
 Any other server gets V1, byte for byte. Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.

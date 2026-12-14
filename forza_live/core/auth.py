@@ -114,6 +114,10 @@ TAG_V2 = "FORZA-ED25519-V2"  # V1 and the mods line (X-Forza-Mods)
 HEADER = "x-forza-auth"
 MODS_HEADER = "x-forza-mods"
 MAX_MODS = 128  # characters of X-Forza-Mods (the game sends no more)
+# The name mod_names gives a signed value it cannot read (longer than MAX_MODS): such a value may
+# name a mod of scores.UNRANKED_MODS, so it is treated as one (fails closed). The game cannot
+# send it: "<" is not in a mod name.
+UNREADABLE_MODS = "<unreadable>"
 KEY_SIZE = 16  # a raw friends key
 PUB_SIZE, SIG_SIZE = 32, 64
 WINDOW = 120  # seconds a signed time may be off the server's
@@ -277,11 +281,11 @@ def auth_header(seed, name, xuid, method, target, body, headers=None, when=None,
 
 
 def mod_names(value):
-    """The mods an X-Forza-Mods value names: lower case, each once, sorted (() for none or for a
-    value longer than MAX_MODS)."""
+    """The mods an X-Forza-Mods value names: lower case, each once, sorted (() for none;
+    (UNREADABLE_MODS,) for a value longer than MAX_MODS)."""
     value = (value or "").strip().lower()
     if len(value) > MAX_MODS:
-        return ()
+        return (UNREADABLE_MODS,)
     return tuple(sorted({n.strip() for n in value.split(",") if n.strip()}))
 
 

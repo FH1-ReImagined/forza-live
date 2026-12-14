@@ -549,7 +549,8 @@ def user_write_race_stats(xuid, body):
              "" if caller_trusted() else " (unverified caller)")
     if caller_trusted():  # what the player's last co-op round paid online (coop_ledger)
         coop_ledger.LEDGER.race_written(xuid, stats["onlineWinnings"])
-        objectives.race(xuid, stats, race_class(body, pos))  # daily and weekly challenges
+        if not scores.unranked_mod():  # a mod of UNRANKED_MODS on: no challenge step
+            objectives.race(xuid, stats, race_class(body, pos))  # daily and weekly challenges
     if stats["hopperId"] in WORLD_HOPPERS:
         world.WORLDS.result(xuid, stats["userFinishPosition"], stats["maxPlaces"],
                             stats["finished"], session=stats["sessionId"],
