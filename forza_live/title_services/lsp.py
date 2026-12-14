@@ -235,7 +235,7 @@ def add_arguments(parser):
                              "with no start) does: enforce keeps it unranked, log (the "
                              "default) only logs and counts it, off skips the check "
                              "(score_token.py)")
-    parser.add_argument("--world-free-roam-rivals", type=int, choices=range(3), default=0,
+    parser.add_argument("--world-free-roam-rivals", type=int, choices=range(5), default=0,
                         help="number of shared CPU rivals in Horizon World free roam (default 0)")
     parser.add_argument("--world-round-minutes", type=float, default=WORLD_ROUND_MINUTES,
                         help="length of a Horizon World round in minutes (default "
