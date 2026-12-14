@@ -23,6 +23,19 @@ Canonical string, the ten lines joined by "\\n" (no "\\n" after the last), signe
     body SHA-256      lower-case hex of the request body; for a HELLO, of the HELLO up to and
                       including its features byte
 
+V2 (ForzaHorizon1-ReImagined #924): a game with gameplay mods on (its live_mods setting, e.g.
+"drag-tires" for the launcher's drag tire mod) signs FORZA-ED25519-V2 in place of V1, and the
+string has one more line, the value of X-Forza-Mods (names, lower case, sorted, joined by ","):
+
+    FORZA-ED25519-V2
+    ... the nine lines above ...
+    mods              X-Forza-Mods as sent
+
+It sends V2 only to a server whose WELCOME has W_MODS (0x10): any other server, and any call
+without mods, gets V1 byte for byte. A server that did not know V2 would take it for forged. The
+mods are the player's word (as X-Forza-Build is): the scoreboards keep the results of a call that
+names a mod of scores.UNRANKED_MODS off the ranked boards.
+
 HTTP. One header,
 
     X-Forza-Auth: FORZA-ED25519-V1 Server=<name>, Xuid=<16 hex>, Time=<unix>, Nonce=<32 hex>,
@@ -40,7 +53,7 @@ UDP. HELLO's friends key slot (after the features byte: u8 length + bytes) holds
                       [raw friends key (16)]
 and the WELCOME ends (after the events byte, when there is one) with 0xA2, flags u8 (1 the XUID
 is bound to a public key, 2 this HELLO proved the XUID, 4 this HELLO had an auth block, 8 the
-XUID is bound to a raw friends key: upgrade it), server time u64 and the challenge (16 random
+XUID is bound to a raw friends key: upgrade it, 16 this server takes V2), server time u64 and the challenge (16 random
 bytes, new for each address). A game sends its first HELLO with an empty slot and answers the
 WELCOME's challenge at once. Older games read nothing after the WELCOME's HTTP port.
   Binding: an XUID with no key on record is bound to the public key of a valid auth block (trust
@@ -97,7 +110,10 @@ from forza_live.core import limits
 log = logging.getLogger("forza-live")
 
 TAG = "FORZA-ED25519-V1"
+TAG_V2 = "FORZA-ED25519-V2"  # V1 and the mods line (X-Forza-Mods)
 HEADER = "x-forza-auth"
+MODS_HEADER = "x-forza-mods"
+MAX_MODS = 128  # characters of X-Forza-Mods (the game sends no more)
 KEY_SIZE = 16  # a raw friends key
 PUB_SIZE, SIG_SIZE = 32, 64
 WINDOW = 120  # seconds a signed time may be off the server's
@@ -109,6 +125,7 @@ OLD_SERVER_LABEL = b"forza-live server key v1|"
 BLOCK = 0xA2  # HELLO auth block and WELCOME auth part
 F_UPGRADE = 0x02  # HELLO block flags
 W_BOUND, W_PROVEN, W_CHECKED, W_LEGACY = 0x01, 0x02, 0x04, 0x08  # WELCOME flags
+W_MODS = 0x10  # WELCOME: this server takes V2 (the signed mods line)
 MAX_NONCES = 200000
 LOG_SECONDS = 600
 VERIFY_RATE = (500, 1000)  # signature checks per second and burst, the whole server
@@ -231,29 +248,55 @@ def old_server_key(friends_key, name):
     return hmac.new(bytes(friends_key), OLD_SERVER_LABEL + name.encode(), hashlib.sha256).digest()[:KEY_SIZE]
 
 
-def canonical(method, target, name, xuid, when, nonce, classname, xmethod, body_hash):
-    return "\n".join((TAG, method, target, name, "%016X" % xuid, str(int(when)), nonce,
-                      classname, xmethod, body_hash)).encode()
+def canonical(method, target, name, xuid, when, nonce, classname, xmethod, body_hash, mods=None):
+    """V1's ten lines; with mods (not None), V2's: its tag and the mods line at the end."""
+    lines = (TAG if mods is None else TAG_V2, method, target, name, "%016X" % xuid, str(int(when)),
+             nonce, classname, xmethod, body_hash)
+    return "\n".join(lines + (() if mods is None else (mods,))).encode()
 
 
-def request_canonical(method, target, name, xuid, when, nonce, headers, body):
+def request_canonical(method, target, name, xuid, when, nonce, headers, body, tag=TAG):
     return canonical(method, target, name, xuid, when, nonce, headers.get("x-classname", ""),
-                     headers.get("x-method", ""), hashlib.sha256(body).hexdigest())
+                     headers.get("x-method", ""), hashlib.sha256(body).hexdigest(),
+                     headers.get(MODS_HEADER, "") if tag == TAG_V2 else None)
 
 
-def auth_header(seed, name, xuid, method, target, body, headers=None, when=None, nonce=None):
-    """The X-Forza-Auth value of a request (tests and tools; the launcher has its own)."""
+def auth_header(seed, name, xuid, method, target, body, headers=None, when=None, nonce=None,
+                mods=None):
+    """The X-Forza-Auth value of a request (tests and tools; the launcher has its own). With
+    mods, V2: headers must carry the same value in X-Forza-Mods."""
     when = int(time.time()) if when is None else int(when)
     nonce = nonce or os.urandom(16).hex()
-    text = request_canonical(method, target, name, xuid, when, nonce, headers or {}, body)
+    headers = dict(headers or {})
+    tag = TAG if mods is None else TAG_V2
+    if mods is not None:
+        headers[MODS_HEADER] = mods
+    text = request_canonical(method, target, name, xuid, when, nonce, headers, body, tag)
     return "%s Server=%s, Xuid=%016X, Time=%d, Nonce=%s, Signature=%s" % (
-        TAG, name, xuid, when, nonce, ed25519.sign(seed, text).hex())
+        tag, name, xuid, when, nonce, ed25519.sign(seed, text).hex())
+
+
+def mod_names(value):
+    """The mods an X-Forza-Mods value names: lower case, each once, sorted (() for none or for a
+    value longer than MAX_MODS)."""
+    value = (value or "").strip().lower()
+    if len(value) > MAX_MODS:
+        return ()
+    return tuple(sorted({n.strip() for n in value.split(",") if n.strip()}))
+
+
+def signed_mods(headers):
+    """The mods of a call signed V2 (X-Forza-Mods), else (). Only for a call whose signature
+    checked out (check_request): an unsigned X-Forza-Mods is not the player's."""
+    a = parse_header(headers.get(HEADER))
+    return mod_names(headers.get(MODS_HEADER)) if a and a["tag"] == TAG_V2 else ()
 
 
 def parse_header(value):
-    """{"server", "xuid", "time", "nonce", "signature"} of an X-Forza-Auth value, or None."""
+    """{"tag", "server", "xuid", "time", "nonce", "signature"} of an X-Forza-Auth value (V1 or
+    V2), or None."""
     scheme, _, rest = (value or "").strip().partition(" ")
-    if scheme != TAG:
+    if scheme not in (TAG, TAG_V2):
         return None
     fields = {}
     for part in rest.split(","):
@@ -265,7 +308,7 @@ def parse_header(value):
         if len(nonce) != 32 or len(sig) != SIG_SIZE:
             return None
         bytes.fromhex(nonce)
-        return {"server": server_name(fields["server"]), "xuid": int(fields["xuid"], 16),
+        return {"tag": scheme, "server": server_name(fields["server"]), "xuid": int(fields["xuid"], 16),
                 "time": int(fields["time"]), "nonce": nonce, "signature": sig}
     except (KeyError, ValueError):
         return None
@@ -605,7 +648,7 @@ def check_request(store, method, target, headers, body, now=None):
         return Checked(False, xuid, "unbound")
     else:
         text = request_canonical(method, target, a["server"], xuid, a["time"], a["nonce"],
-                                 headers, body)
+                                 headers, body, a["tag"])
         who = _client.get()
         good = checked_signature(pub, text, a["signature"], who, xuid)
         if good is None:
@@ -981,7 +1024,7 @@ def welcome(store, peer, now=None):
     flags = (W_BOUND if bound_pub(store, peer.xuid) is not None else 0) | (
         W_LEGACY if legacy_hash(store, peer.xuid) is not None and not upgrades_over(now) else 0) | (
         W_PROVEN if getattr(peer, "friends_ok", False) else 0) | (
-        W_CHECKED if getattr(peer, "auth_checked", False) else 0)
+        W_CHECKED if getattr(peer, "auth_checked", False) else 0) | W_MODS
     nonce = challenge(peer)
     peer.auth_told = True
     return bytes([BLOCK, flags]) + struct.pack(">Q", int(now)) + nonce

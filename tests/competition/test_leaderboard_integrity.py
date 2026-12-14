@@ -563,10 +563,16 @@ class SignedScoresTest(ta.Base):
         scores.configure(self.tmp.name, "main-1")
         self.addCleanup(scores.configure, self.tmp.name, "")
 
-    def score(self, xuid, score, build="0.2.1/tu4", method="SubmitScoreEx", **kw):
+    def score(self, xuid, score, build="0.2.1/tu4", method="SubmitScoreEx", mods=None, sent=None, **kw):
         def named(headers, body):
             if build is not None:
                 headers["x-forza-build"] = build
+            if mods is not None:  # signed V2 (ReImagined #924); `sent`: an unsigned X-Forza-Mods
+                headers[auth.HEADER] = auth.auth_header(kw.get("seed", ta.SEED), ta.MAIN, xuid, "POST",
+                                                        ta.TITLE, body, headers, mods=mods)
+                headers[auth.MODS_HEADER] = mods
+            if sent is not None:
+                headers[auth.MODS_HEADER] = sent
             return body
         return self.call("Scoreboard", method, x.ScoreboardSubmitScoreEx_Params,
                          {"type": 3, "data": {"base": score_data(199, score), "numCarsPassed": 0}},
@@ -578,6 +584,43 @@ class SignedScoresTest(ta.Base):
                            "carId": AVENTADOR, "carClassId": 7, "carDriveTypeId": 1},
                           xuid=xuid, **kw)
         return round(x.decode(x.ScoreboardGetBestScores_Results, reply, 12)[0]["bestScore"]["score"], 3)
+
+    def test_a_listed_mod_keeps_its_results_off_the_boards(self):
+        """A call signed V2 that names a mod of UNRANKED_MODS (the drag tires, ReImagined #924):
+        kept unranked with the reason, told to the player as its own best, never on the board."""
+        self.sign_in()
+        self.assertEqual(self.status(self.score(ta.XUID, 100.0, mods="drag-tires")), (0, 0))
+        self.assertNotIn(BOARD, scores.STORE.boards)
+        row = scores.STORE.unranked[BOARD]["%016X" % ta.XUID]
+        self.assertEqual((row["unranked"], row["mods"], row["verified"]), ("mod: drag-tires", "drag-tires", True))
+        # its own best while the mod is on; off, its ranked best only (none), so its next time ranks
+        self.assertEqual(self.best(ta.XUID, tamper=lambda h, b: self.v2(h, b, "drag-tires")), 100.0)
+        self.assertEqual(self.best(ta.XUID), round(scores.no_best(3), 3))
+        self.assertEqual(self.status(self.score(ta.XUID, 107.0)), (0, 0))
+        self.assertEqual(scores.STORE.boards[BOARD]["%016X" % ta.XUID]["score"], 107.0)
+        self.assertNotIn("mods", scores.STORE.boards[BOARD]["%016X" % ta.XUID])
+
+    def test_a_mod_not_on_the_list_ranks(self):
+        self.sign_in()
+        self.assertEqual(self.status(self.score(ta.XUID, 100.0, mods="loading-tips")), (0, 0))
+        row = scores.STORE.boards[BOARD]["%016X" % ta.XUID]
+        self.assertEqual((row["mods"], row["verified"]), ("loading-tips", True))
+        self.assertEqual(scores.STORE.unranked, {})
+
+    def test_an_unsigned_mods_header_changes_nothing(self):
+        """X-Forza-Mods under a V1 signature is nobody's word: the result ranks as before (and
+        nobody can put another player's result off the boards by adding it)."""
+        self.sign_in()
+        self.assertEqual(self.status(self.score(ta.XUID, 100.0, sent="drag-tires")), (0, 0))
+        row = scores.STORE.boards[BOARD]["%016X" % ta.XUID]
+        self.assertNotIn("mods", row)
+        self.assertEqual(scores.STORE.unranked, {})
+
+    def v2(self, headers, body, mods):
+        headers[auth.HEADER] = auth.auth_header(ta.SEED, ta.MAIN, ta.XUID, "POST", ta.TITLE, body,
+                                                headers, mods=mods)
+        headers[auth.MODS_HEADER] = mods
+        return body
 
     def test_a_signing_game_is_verified_and_ranks(self):
         self.sign_in()

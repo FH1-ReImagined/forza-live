@@ -21,7 +21,8 @@ does: kept for review (STORE.unranked, the player's best one per board) but neve
 is a result from an unverified caller, one whose ghost fails the checks (ghost.py; the
 player's previous row stays), one faster than the time since its event started (score_token:
 GetBestScores as a race loads, a speed zone's GetRows as the car enters it; with --score-tokens
-enforce, only logged with log, the default), and rows an operator unranks. An unverified
+enforce, only logged with log, the default), one from a call that names a mod of
+UNRANKED_MODS (X-Forza-Mods, signed V2: auth.py), and rows an operator unranks. An unverified
 caller is still told its own unranked best (own_best), to itself alone, so the game does not
 send its slower times again, and races it in Rivals when nobody else is on the board; a
 signed-in caller is told its ranked best only. /admin/scores
@@ -130,6 +131,12 @@ MAX_PENDING_GHOSTS = 4096  # new bests waiting for their ghost (UploadFile follo
 SERVER_ID = ""
 _server_id = None
 _source = contextvars.ContextVar("score_source", default=None)
+_mods = contextvars.ContextVar("score_mods", default=())
+# Gameplay mods whose results stay off the ranked boards (kept unranked, the reason "mod: <name>"):
+# a call signed V2 names the mods that are on (auth.py). drag-tires: the launcher's drag tire for
+# every car (ForzaHorizon1-ReImagined #924), more grip off the line and a lower PI, which a row
+# (car, class, PI, assists) does not show.
+UNRANKED_MODS = frozenset({"drag-tires"})
 ID_CHARS = re.compile(r"[^A-Za-z0-9._+/-]")
 
 
@@ -160,13 +167,20 @@ def server_id():
     return _server_id
 
 
-def set_source(trusted, build):
-    """Who the title service call being handled is from; returns the token for reset_source."""
-    return _source.set((bool(trusted), clean_id(build or "")))
+def set_source(trusted, build, mods=()):
+    """Who the title service call being handled is from, and the mods its signature names;
+    returns the token for reset_source."""
+    return _source.set((bool(trusted), clean_id(build or ""))), _mods.set(tuple(mods))
 
 
 def reset_source(token):
-    _source.reset(token)
+    _source.reset(token[0])
+    _mods.reset(token[1])
+
+
+def unranked_mod():
+    """The first mod of UNRANKED_MODS the call being handled names, or None."""
+    return next((m for m in _mods.get() if m in UNRANKED_MODS), None)
 
 
 def source():
@@ -642,7 +656,8 @@ def own_entry(xuid, kind, sbid, stt, trusted=None):
       - a signed-in caller's results go on the board, so its ranked row is its best. A result of
         its own kept unranked (from before it signed in here, or a refused ghost) is not: it
         would keep the game from submitting a time that ranks;
-      - an unverified caller's results are kept unranked (submit), so its best is the better of
+      - an unverified caller's results are kept unranked (submit), and so are those of a call
+        that names a mod of UNRANKED_MODS, so its best is the better of
         its ranked row (from before the tags, or from when it was signed in) and its unranked
         one: a slower time is not submitted again. Its unranked best is shown to it alone (its
         best, its own Rivals target), never in a board, another player's rival, a rollup or the
@@ -652,7 +667,7 @@ def own_entry(xuid, kind, sbid, stt, trusted=None):
     key = "%016X" % xuid
     bigger = kind in BIGGER_IS_BETTER
     rows = [STORE.board(kind, sbid, stt).get(key)]
-    if not trusted:
+    if not trusted or unranked_mod():
         rows.append(STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key))
     best = None
     for e in rows:
@@ -706,7 +721,10 @@ def submit(xuid, gamertag, kind, data, extra=None):
     for k in ("usedSTM", "usedTCS", "usedABS", "usedAutoBrake", "usedAutoShifting", "usedClutch"):
         entry[k] = data[k]
     tag(entry, trusted, build)
-    if trusted and kind in (SPEED_TRAP, SPEED_ZONE):
+    mod = unranked_mod()
+    if _mods.get():
+        entry["mods"] = ",".join(_mods.get())
+    if trusted and not mod and kind in (SPEED_TRAP, SPEED_ZONE):
         # Daily and weekly challenges: every pass counts there, a best or not (objectives.py)
         from forza_live.competition import objectives  # it imports this module
         objectives.speed(xuid, kind, sbid, score, data["carClassId"])
@@ -716,6 +734,13 @@ def submit(xuid, gamertag, kind, data, extra=None):
         if unrank(board_key(kind, sbid, stt), entry, "unverified"):
             STORE.save()
             log.info("title: score %016X: unverified caller, kept unranked", xuid)
+        return nothing
+    if mod:
+        # The player's game says a gameplay mod is on (signed V2): the boards are for the game
+        # as it is.
+        if unrank(board_key(kind, sbid, stt), entry, "mod: " + mod):
+            STORE.save()
+            log.info("title: score %016X: mod %s on, kept unranked", xuid, mod)
         return nothing
     # The time since the event's start (score_token): a result faster than that is not real.
     problem = score_token.check(xuid, kind, sbid, stt, score)
@@ -1217,7 +1242,7 @@ def notify_rival(xuid, body):
     mine = board.get("%016X" % xuid)
     if not mine or not p["rivalXuid"] or p["rivalXuid"] == xuid:
         return x.reply()
-    if not source()[0]:  # its time is unranked: the row here is an older one, not what it beat
+    if not source()[0] or unranked_mod():  # its time is unranked: the row here is an older one
         log.info("title: unverified caller %016X: rival %016X not told", xuid, p["rivalXuid"])
         return x.reply()
     me = user_data(mine)

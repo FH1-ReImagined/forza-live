@@ -44,6 +44,7 @@ X-UserId: 0x9a7b6b0a63bf2                               (the caller's XUID)
 X-TransactionId: <GUID as hex>                          (transactional calls only)
 X-Forza-Auth: FORZA-ED25519-V1 Server=...               (our game, below)
 X-Forza-Build: 0.2.0/tu4                                (our game, below)
+X-Forza-Mods: drag-tires                                (our game with mods on, V2 only)
 
 <parameters>
 ```
@@ -68,7 +69,13 @@ minutes), its race stats marked `verified: false`, and never the player's word w
 (`caller_trusted()`; its scores are kept unranked, off the boards). Our game also names its build,
 `X-Forza-Build: <id>/tu<0|4>` (the launcher's version, or `git-<commit>` for a source build; CMake's
 `FORZA_BUILD_ID`), which the server keeps with each leaderboard row so the rows of a bad build can
-be found (FH1 #517). Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
+be found (FH1 #517). With gameplay mods on (the game's `live_mods`, set by ReImagined's launcher:
+`drag-tires` for its drag tire mod, ReImagined #924), and only to a server whose WELCOME has flag
+`0x10`, the game signs `FORZA-ED25519-V2` instead: the same string with one more line, the value
+of `X-Forza-Mods: <names, sorted, comma separated>`, which it sends too. This server takes both,
+and keeps the results of a V2 call that names a mod of `scores.UNRANKED_MODS` off the ranked
+boards (unranked, reason `mod: <name>`). An `X-Forza-Mods` without a V2 signature is ignored.
+Any other server gets V1, byte for byte. Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.
 
