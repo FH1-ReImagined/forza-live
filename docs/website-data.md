@@ -91,7 +91,8 @@ The first result a signed-in player gets on the boards (a speed trap, speed zone
 1000 Club medal, also one driven with a mod that keeps it off the boards) is noted in its record
 (`players/<XUID>.json`, `firstScore`); at each start the server notes it for the players whose
 rows are older than that (also unranked rows from games before signed requests and rows kept for
-a mod; not too-fast ones or refused ghosts). The website accounts service
+a mod; not too-fast ones or refused ghosts: a too-fast modded result is kept as a too-fast
+one, `start: ...`). The website accounts service
 (`accounts/`) links a website account only to a player with one, and counts its likes, votes
 and reports from then on: one speed trap uploaded to the server at any time is enough, playing in
 a lobby or a signed sign-in is not needed.

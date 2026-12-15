@@ -551,11 +551,13 @@ class ModRowTest(Base):
         self.assertIn("stay off the boards", done["note"])
         self.assertEqual(self.rows(), [("DriverB", 90.0, -1)])
         self.assertEqual(self.unranked(), {"%016X" % A_XUID: self.MOD_ROW})
-        # a filter for the mod rows themselves changes nothing; delete still takes them
+        self.submit(C_XUID, 70.0, **self.DRAG)   # a second mod row: both counted
         _, done = self.admin("POST", "/admin/scores/rank", reason="mod: ")
-        self.assertEqual((done["changed"], done["skipped"]), (0, 1))
+        self.assertEqual((done["matched"], done["changed"], done["skipped"]), (2, 0, 2))
+        self.assertIn("2 unranked rows", done["note"])
+        # a filter for the mod rows themselves changes nothing; delete still takes them
         _, done = self.admin("POST", "/admin/scores/delete", reason="mod: ")
-        self.assertEqual(done["changed"], 1)
+        self.assertEqual(done["changed"], 2)
         self.assertEqual(self.unranked(), {})
         # no mod rows among the matches: no note
         _, done = self.admin("POST", "/admin/scores/rank", server="main-1")
@@ -580,9 +582,24 @@ class ModRowTest(Base):
         self.addCleanup(setattr, score_token, "MODE", score_token.MODE)
         score_token.MODE = "enforce"
         self.clock.race(score_token.NO_START_GRACE)
-        self.submit(0x0009000000000D04, 60.0, **self.DRAG)   # no start
+        failed = score_token.status()["score_tokens"]["failed"]
+        with self.assertLogs("forza-live", "WARNING"):
+            self.submit(0x0009000000000D04, 60.0, **self.DRAG)   # no start
         self.assertEqual(got, [B_XUID, C_XUID])
-        self.assertIn("%016X" % 0x0009000000000D04, scores.STORE.unranked[BOARD])  # still kept
+        self.assertEqual(score_token.status()["score_tokens"]["failed"], failed + 1)
+        # kept for review like any too-fast lap, not as a mod row: no firstScore at the next start
+        self.assertEqual(self.unranked()["%016X" % 0x0009000000000D04], (60.0, "start: no start"))
+        self.assertNotIn("%016X" % 0x0009000000000D04, scores.first_results())
+
+    def test_log_mode_logs_a_modded_lap_with_no_start(self):
+        from forza_live.competition import score_token
+        self.clock.race(score_token.NO_START_GRACE)
+        failed = score_token.status()["score_tokens"]["failed"]
+        with self.assertLogs("forza-live", "WARNING") as logs:
+            self.submit(B_XUID, 60.0, **self.DRAG)   # no start, --score-tokens log
+        self.assertIn("kept for the mod drag-tires (--score-tokens log)", logs.output[0])
+        self.assertEqual(score_token.status()["score_tokens"]["failed"], failed + 1)
+        self.assertEqual(self.unranked()["%016X" % B_XUID], (60.0, "mod: drag-tires"))
 
     def test_a_modded_result_replaces_an_unverified_row(self):
         """A row from before the player signed in here blocks nothing: while the mod is on it is

@@ -759,15 +759,25 @@ def submit(xuid, gamertag, kind, data, extra=None):
     if mod:
         # The player's game says a gameplay mod is on (signed V2): the boards are for the game
         # as it is. The call is signed by the player's own key, so it is a result of theirs
-        # (firstScore), unless --score-tokens enforce finds it faster than its start. A row kept
-        # for review (a refused ghost, an operator, the start check) stays: a modded result does
-        # not replace it. A better modded result replaces an unverified one (own_entry counts
-        # that row while the mod is on, so the game does not send every faster lap again).
+        # (firstScore). The start check runs as for any lap: under --score-tokens enforce a
+        # result faster than its start is kept for review ("start: "), not for the mod, and is
+        # not the player's (no firstScore). A row kept for review (a refused ghost, an operator,
+        # the start check) stays: a modded result does not replace it. A better modded result
+        # replaces an unverified one (own_entry counts that row while the mod is on, so the game
+        # does not send every faster lap again).
         problem = score_token.check(xuid, kind, sbid, stt, score)
         if problem:
             score_token.count(kind, sbid, stt, problem)
-        if not problem or score_token.MODE != "enforce":
-            scored(xuid)
+            if score_token.MODE == "enforce":
+                if unrank(board_key(kind, sbid, stt), entry, "start: " + problem):
+                    STORE.save()
+                log.warning("title: score %016X on board %d type %d: %.3f %s (mod %s on); kept "
+                            "unranked", xuid, sbid, kind, score, problem, mod)
+                return nothing
+            log.warning("title: score token: board %s, player %s, score %.3f: %s; kept for the "
+                        "mod %s (--score-tokens log)", board_key(kind, sbid, stt), public_id(xuid),
+                        score, problem if problem == "no start" else "too fast, " + problem, mod)
+        scored(xuid)
         STORE.load()
         review = STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key)
         if review and for_review(review.get("unranked", "")):
