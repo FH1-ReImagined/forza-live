@@ -517,8 +517,9 @@ def first_results():
     a 1000 Club medal: what a player had before the server kept firstScore (lsp.backfill_first_scores).
     Also the unranked rows of unverified callers (reason "unverified": a game from before signed
     requests): the link itself is signed by the XUID's bound key, so a row is no proof of who drove
-    it either way. Not the rows kept off for a too-fast time ("start: ...") or a refused ghost
-    ("ghost: ..."), and implausible speeds are never kept."""
+    it either way. And the rows kept for a mod ("mod: ..."): a signed call's results (submit
+    calls scored for them). Not the rows kept off for a too-fast time ("start: ...") or a refused
+    ghost ("ghost: ..."), and implausible speeds are never kept."""
     STORE.load()
     out = {}
 
@@ -533,7 +534,7 @@ def first_results():
                 add(key, e.get("submitted"))
     for board in STORE.unranked.values():
         for key, e in board.items():
-            if isinstance(e, dict) and e.get("unranked") == "unverified":
+            if isinstance(e, dict) and (e.get("unranked") == "unverified" or is_mod_row(e)):
                 add(key, e.get("submitted"))
     for key, e in STORE.club.items():
         if isinstance(e, dict) and isinstance(e.get("cars"), dict) and club_medals(e):
@@ -615,10 +616,23 @@ def tag(entry, trusted, build):
     return entry
 
 
+def is_mod_row(entry):
+    """An unranked row kept because the player's game named a mod of UNRANKED_MODS."""
+    return bool(entry) and entry.get("unranked", "").startswith("mod: ")
+
+
+def for_review(reason):
+    """A reason that puts a result up for review: a refused ghost, the start check, an operator.
+    Not a mod (the player's own choice) nor an unverified caller (anyone can send one)."""
+    return not reason.startswith("mod: ") and reason != "unverified"
+
+
 def unrank(key, entry, reason, ghost=None):
     """Keeps a result off the boards, for review: the player's best unranked one on the board
-    (a better one replaces it), with its refused ghost (DATA_DIR/ghosts/review). False when it is
-    not kept (not better, or the server has too many)."""
+    (a better one replaces it), with its refused ghost (DATA_DIR/ghosts/review). A result put up
+    for review (for_review) replaces a row kept for a mod, better or not: that row only says the
+    player drove with a mod, and the review row must not be lost to it. False when it is not kept
+    (not better, or the server has too many)."""
     STORE.load()
     review = STORE.unranked.get(key)
     if review is None:
@@ -626,7 +640,8 @@ def unrank(key, entry, reason, ghost=None):
             return False
         review = {}
     old = review.get(entry["xuid"])
-    if old and not better(entry["score"], old["score"], int(key.split(":")[0]) in BIGGER_IS_BETTER):
+    if old and not (is_mod_row(old) and for_review(reason)) and \
+            not better(entry["score"], old["score"], int(key.split(":")[0]) in BIGGER_IS_BETTER):
         return False
     if not old and len(review) >= limits.MAX_PLAYERS:
         return False
@@ -664,8 +679,8 @@ def own_entry(xuid, kind, sbid, stt, trusted=None):
         one: a slower time is not submitted again. Its unranked best is shown to it alone (its
         best, its own Rivals target), never in a board, another player's rival, a rollup or the
         public JSON. A signed-in caller with a mod on takes only an unranked row kept for a mod:
-        one kept for another reason (a refused ghost, an operator, the start check) is not its
-        modded best."""
+        one kept for an unverified caller (from before it signed in here) is its own too. One kept
+        for review (a refused ghost, an operator, the start check) is not its modded best."""
     if trusted is None:
         trusted = source()[0]
     key = "%016X" % xuid
@@ -673,7 +688,7 @@ def own_entry(xuid, kind, sbid, stt, trusted=None):
     rows = [STORE.board(kind, sbid, stt).get(key)]
     if not trusted or unranked_mod():
         row = STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key)
-        if row and (not trusted or row.get("unranked", "").startswith("mod: ")):
+        if row and (not trusted or not for_review(row.get("unranked", ""))):
             rows.append(row)
     best = None
     for e in rows:
@@ -743,11 +758,19 @@ def submit(xuid, gamertag, kind, data, extra=None):
         return nothing
     if mod:
         # The player's game says a gameplay mod is on (signed V2): the boards are for the game
-        # as it is. A row kept for review for another reason (a refused ghost, an operator, the
-        # start check) stays: a modded result does not replace it.
+        # as it is. The call is signed by the player's own key, so it is a result of theirs
+        # (firstScore), unless --score-tokens enforce finds it faster than its start. A row kept
+        # for review (a refused ghost, an operator, the start check) stays: a modded result does
+        # not replace it. A better modded result replaces an unverified one (own_entry counts
+        # that row while the mod is on, so the game does not send every faster lap again).
+        problem = score_token.check(xuid, kind, sbid, stt, score)
+        if problem:
+            score_token.count(kind, sbid, stt, problem)
+        if not problem or score_token.MODE != "enforce":
+            scored(xuid)
         STORE.load()
         review = STORE.unranked.get(board_key(kind, sbid, stt), {}).get(key)
-        if review and not review.get("unranked", "").startswith("mod: "):
+        if review and for_review(review.get("unranked", "")):
             log.info("title: score %016X: mod %s on, not kept (a row of its own is kept for "
                      "review: %s)", xuid, mod, review.get("unranked"))
             return nothing
@@ -961,6 +984,8 @@ def challenge_completed(gamertag_of):
         if mod:  # the board, and the challenges' medal step, are for the game as it is
             log.info("title: 1000 Club %016X: challenge %08X in car %d with mod %s on: not "
                      "counted", xuid, thumb, car, mod)
+            if car != 0:
+                scored(xuid)  # a signed result of the player's own all the same (submit)
             return x.reply()
         from forza_live.competition import objectives  # it imports this module
         objectives.medal(xuid, car, thumb)  # daily and weekly challenges
@@ -1424,6 +1449,8 @@ def admin_change(action, key, where, entry):
                      "unranked one of the player's is kept)", entry["xuid"], entry["score"], key)
         return True
     if action == "rank" and where == "unranked":
+        if is_mod_row(entry):  # driven with a mod: never a ranked result (admin() says so)
+            return False
         board = STORE.board(*(int(v) for v in key.split(":")), create=True)
         if board is None:
             return False
@@ -1475,6 +1502,8 @@ def admin(method, path, query):
         return 400, "application/json", json.dumps(
             {"error": "a change needs a filter: " + ", ".join(ADMIN_FILTERS)}).encode()
     changed = sum(admin_change(action, key, where, entry) for where, key, entry in rows)
+    modded = sum(1 for where, _, entry in rows if where == "unranked" and is_mod_row(entry)) \
+        if action == "rank" else 0
     if changed:
         STORE.save()
         from forza_live.competition import leaderboards
@@ -1482,8 +1511,12 @@ def admin(method, path, query):
     log.warning("title: /admin/scores/%s %s: %d of %d rows", action,
                 urllib.parse.urlencode({k: v[0] for k, v in query.items() if k != "token"}),
                 changed, len(rows))
-    return 200, "application/json", json.dumps({"action": action, "matched": len(rows),
-                                                "changed": changed}).encode()
+    done = {"action": action, "matched": len(rows), "changed": changed}
+    if modded:
+        done["skipped"] = modded
+        done["note"] = ("%d unranked rows kept for a mod (reason \"mod: ...\") stay off the boards: "
+                        "a mod's results never rank" % modded)
+    return 200, "application/json", json.dumps(done).encode()
 
 
 def submit_score(gamertag_of, ex):

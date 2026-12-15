@@ -76,7 +76,15 @@ of `X-Forza-Mods: <names, sorted, comma separated>`, which it sends too. This se
 and keeps the results of a V2 call that names a mod of `scores.UNRANKED_MODS` off the ranked
 boards (unranked, reason `mod: <name>`; a value longer than 128 characters counts as the mod
 `<unreadable>`). Such a call tells no rival, adds no 1000 Club medal and moves no daily or weekly
-challenge. An `X-Forza-Mods` without a V2 signature is ignored.
+challenge. It still counts as a result of the player's own (`firstScore`: the website link and
+its likes), since the call is signed by the player's key; with `--score-tokens enforce`, not when
+the result is faster than its start. A player has one unranked row per board, so a `mod: ` row
+gives way: a result put up for review (a refused ghost, the start check, an operator's unrank)
+replaces it, better or not, and a modded result never replaces one of those. A better modded
+result does replace an `unverified` row (one from before the player signed in here), and while
+the mod is on that row counts as the player's best, so the game does not send every faster
+modded lap again. `/admin/scores/rank` leaves `mod: ` rows unranked and says how many it skipped
+(`skipped`, `note`). An `X-Forza-Mods` without a V2 signature is ignored.
 Any other server gets V1, byte for byte. Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.

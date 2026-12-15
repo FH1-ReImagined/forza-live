@@ -432,7 +432,8 @@ migration: the existing rows have no tags, show as before and are found with `bu
 - `POST /admin/scores/unrank?<filters>`: ranked rows off the boards, kept for review with
   their ghosts;
 - `POST /admin/scores/rank?<filters>`: unranked rows back on their boards, where they are
-  better than the player's row there (a kept ghost too, when it passes the checks);
+  better than the player's row there (a kept ghost too, when it passes the checks). Rows kept
+  for a mod (reason `mod: ...`) stay unranked: the reply counts them as `skipped`;
 - `POST /admin/scores/delete?<filters>`: rows and their ghosts removed.
 
 Filters: `server`, `build` (`none`: the rows from before the tags), `verified` (0 or 1),

@@ -88,9 +88,10 @@ The 1000 Club counts medals from signed-in players only, and keeps the same tags
 player's row.
 
 The first result a signed-in player gets on the boards (a speed trap, speed zone, event time or
-1000 Club medal) is noted in its record (`players/<XUID>.json`, `firstScore`); at each start the
-server notes it for the players whose rows are older than that (also unranked rows from games
-before signed requests; not too-fast ones or refused ghosts). The website accounts service
+1000 Club medal, also one driven with a mod that keeps it off the boards) is noted in its record
+(`players/<XUID>.json`, `firstScore`); at each start the server notes it for the players whose
+rows are older than that (also unranked rows from games before signed requests and rows kept for
+a mod; not too-fast ones or refused ghosts). The website accounts service
 (`accounts/`) links a website account only to a player with one, and counts its likes, votes
 and reports from then on: one speed trap uploaded to the server at any time is enough, playing in
 a lobby or a signed sign-in is not needed.

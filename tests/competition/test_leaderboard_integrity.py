@@ -486,6 +486,121 @@ class OwnBestTest(Base):
         self.assertEqual(self.best(A_XUID, **drag), 100.0)
 
 
+class ModRowTest(Base):
+    """A player has one unranked row per board, and a row kept for a mod ("mod: ", ReImagined
+    #924) shares it with the rows kept for review: those replace it, better or not."""
+
+    best = OwnBestTest.best
+    DRAG = {"mods": ("drag-tires",)}
+    MOD_ROW = (50.0, "mod: drag-tires")
+
+    def setUp(self):
+        super().setUp()
+        self.submit(A_XUID, 50.0, **self.DRAG)   # first: a faster lap with the drag tires
+        self.assertEqual(self.unranked(), {"%016X" % A_XUID: self.MOD_ROW})
+
+    def test_a_refused_ghost_replaces_a_mod_row(self):
+        reply = self.submit(A_XUID, 115.13)
+        self.upload(A_XUID, reply["scoreId"], tg.ghost(tg.replay_init(lap=115.13, name="DriverA"),
+                                                      tg.replay_data(lap=115.13)))
+        [(_, _, old_ghost)] = self.rows()
+        reply = self.submit(A_XUID, 93.294)
+        with self.assertLogs("forza-live", "WARNING"):
+            self.upload(A_XUID, reply["scoreId"], tg.ghost(tg.replay_init(lap=115.13),
+                                                          tg.replay_data(lap=115.13)))
+        self.assertEqual(self.rows(), [("DriverA", 115.13, old_ghost)])
+        self.assertEqual(self.unranked(),
+                         {"%016X" % A_XUID: (93.294, "ghost: lap time 115.130 s, the score is 93.294 s")})
+        review = scores.STORE.unranked[BOARD]["%016X" % A_XUID]
+        self.assertTrue(os.path.isfile(scores.review_ghost_path(review["scoreId"])))
+        # a modded lap, even a faster one, leaves the review row as it is
+        self.submit(A_XUID, 40.0, **self.DRAG)
+        self.assertEqual(self.unranked()["%016X" % A_XUID][0], 93.294)
+
+    def test_the_start_check_replaces_a_mod_row(self):
+        from forza_live.competition import score_token
+        self.addCleanup(setattr, score_token, "MODE", score_token.MODE)
+        score_token.MODE = "enforce"
+        self.clock.race(score_token.NO_START_GRACE)
+        with self.assertLogs("forza-live", "WARNING"):
+            self.submit(A_XUID, 107.228)   # no GetBestScores before it: no start
+        self.assertEqual(self.unranked(), {"%016X" % A_XUID: (107.228, "start: no start")})
+        self.assertEqual(self.rows(), [])
+
+    def test_an_operator_unrank_replaces_a_mod_row(self):
+        reply = self.submit(A_XUID, 115.13)
+        self.upload(A_XUID, reply["scoreId"], tg.ghost(tg.replay_init(lap=115.13, name="DriverA"),
+                                                      tg.replay_data(lap=115.13)))
+        code, done = self.admin("POST", "/admin/scores/unrank", player="%016X" % A_XUID,
+                                state="ranked")
+        self.assertEqual((code, done["changed"]), (200, 1))
+        self.assertEqual(self.rows(), [])
+        self.assertEqual(self.unranked(), {"%016X" % A_XUID: (115.13, "operator")})
+        review = scores.STORE.unranked[BOARD]["%016X" % A_XUID]
+        self.assertTrue(review["reviewGhost"])   # its ghost kept for review, not deleted
+        # and ranked again after review, ghost and all
+        _, done = self.admin("POST", "/admin/scores/rank", player="%016X" % A_XUID)
+        self.assertEqual(done["changed"], 1)
+        self.assertEqual([(t, s) for t, s, _ in self.rows()], [("DriverA", 115.13)])
+        self.assertGreaterEqual(self.rows()[0][2], 0)
+
+    def test_rank_leaves_mod_rows_off_the_boards(self):
+        self.submit(B_XUID, 90.0, trusted=False)
+        code, done = self.admin("POST", "/admin/scores/rank", server="main-1")
+        self.assertEqual((code, done["matched"], done["changed"], done["skipped"]), (200, 2, 1, 1))
+        self.assertIn("stay off the boards", done["note"])
+        self.assertEqual(self.rows(), [("DriverB", 90.0, -1)])
+        self.assertEqual(self.unranked(), {"%016X" % A_XUID: self.MOD_ROW})
+        # a filter for the mod rows themselves changes nothing; delete still takes them
+        _, done = self.admin("POST", "/admin/scores/rank", reason="mod: ")
+        self.assertEqual((done["changed"], done["skipped"]), (0, 1))
+        _, done = self.admin("POST", "/admin/scores/delete", reason="mod: ")
+        self.assertEqual(done["changed"], 1)
+        self.assertEqual(self.unranked(), {})
+        # no mod rows among the matches: no note
+        _, done = self.admin("POST", "/admin/scores/rank", server="main-1")
+        self.assertNotIn("skipped", done)
+
+    def test_a_signed_modded_result_is_the_players_own(self):
+        """firstScore (the website link, its likes): a modded result is signed by the player's
+        key, so it counts, the 1000 Club medal too; not a too-fast one with the start check on."""
+        got = []
+        self.addCleanup(setattr, scores, "SCORED", scores.SCORED)
+        scores.SCORED = got.append
+        self.submit(B_XUID, 60.0, **self.DRAG)
+        self.assertEqual(got, [B_XUID])
+        done = self.svc[("Challenge", "ChallengeCompleted")]
+        self.call(done, C_XUID, A.ForzaChallengeChallengeCompleted_Params,
+                  {"carId": AVENTADOR, "challengeThumbprint": 0xAE6828D3}, mods=("drag-tires",))
+        self.assertEqual(got, [B_XUID, C_XUID])
+        self.assertNotIn("%016X" % C_XUID, scores.STORE.club)
+        # kept at start for rows from before firstScore (lsp.backfill_first_scores)
+        self.assertIn("%016X" % A_XUID, scores.first_results())
+        from forza_live.competition import score_token
+        self.addCleanup(setattr, score_token, "MODE", score_token.MODE)
+        score_token.MODE = "enforce"
+        self.clock.race(score_token.NO_START_GRACE)
+        self.submit(0x0009000000000D04, 60.0, **self.DRAG)   # no start
+        self.assertEqual(got, [B_XUID, C_XUID])
+        self.assertIn("%016X" % 0x0009000000000D04, scores.STORE.unranked[BOARD])  # still kept
+
+    def test_a_modded_result_replaces_an_unverified_row(self):
+        """A row from before the player signed in here blocks nothing: while the mod is on it is
+        the player's best (the game does not send slower laps), and a better one replaces it."""
+        self.submit(B_XUID, 60.0, trusted=False)
+        self.assertEqual(self.best(B_XUID, **self.DRAG), 60.0)
+        self.assertEqual(self.best(B_XUID), NO_TIME)   # mod off: its ranked best only
+        self.submit(B_XUID, 65.0, **self.DRAG)          # not better: the unverified row stays
+        self.assertEqual(self.unranked()["%016X" % B_XUID], (60.0, "unverified"))
+        self.submit(B_XUID, 55.0, **self.DRAG)
+        self.assertEqual(self.unranked()["%016X" % B_XUID], (55.0, "mod: drag-tires"))
+        self.assertEqual(self.best(B_XUID, **self.DRAG), 55.0)
+        # an unverified caller with that XUID only replaces it with a better time
+        self.submit(B_XUID, 58.0, trusted=False)
+        self.assertEqual(self.unranked()["%016X" % B_XUID], (55.0, "mod: drag-tires"))
+        self.assertEqual(self.rows(), [])
+
+
 class RivalsTest(Base):
     """GetRivalAndPersonalBest always answers a rival row (FH1 #591): with the rival's XUID 0 the
     game ends X RIVALS in "There was an error communicating with the Turn 10 server" and the
