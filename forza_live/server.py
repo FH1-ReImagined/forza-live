@@ -104,7 +104,8 @@ DATAGRAM_NAMES = {
     CHALLENGE: "CHALLENGE", STATS: "STATS", FRIEND: "FRIEND", CHAT: "CHAT", events.KIND: "EVENT",
     RELAY_INFO: "RELAY_INFO", relay_node.RELAY_LINK: "RELAY_LINK",
     relay_node.RELAY_PONG: "RELAY_PONG"}
-MAX_MATCH_RECORD = 1300
+MATCH_RESULTS_BODY = 1400
+MAX_MATCH_RECORD = MATCH_RESULTS_BODY - 6 - 14  # request/count, then player id/XUID/length
 MATCH_RESULTS_MAX = 25  # sessions answered per search (Forza asks for up to 25)
 SESSION_INFO_SIZE = 0x3C  # XSESSION_INFO: session id, host XNADDR, key-exchange key
 MAX_PRESENCE_EXTRA = 1024
@@ -1092,11 +1093,10 @@ class ForzaLive(asyncio.DatagramProtocol):
     # --- Matchmaking sessions (RecompiledHaloReach's docs/online_plan.md section 5.4) ---
     # A player hosting a matchmaking session publishes it with a search key (the
     # playlist); players searching with that key get the room's matching sessions. The
-    # session record is the client's (XSESSION_INFO, slots, properties, QoS data); the
-    # server reads only the slots. Every searching group also hosts a session (Reach), and
-    # two groups that find each other both join the other and wait for it forever, so a
-    # searcher with a session of its own only sees older sessions: newer groups join
-    # older ones.
+    # session record is the client's (XSESSION_INFO, slots, properties, contexts, QoS).
+    # Every searching group also hosts a session (Reach). Two groups that find each
+    # other both join the other and wait for it forever, so a searcher with a session
+    # of its own only sees older sessions: newer groups join older ones.
     #
     # Placement: a search gets only sessions with a free public slot, the fullest first
     # (then the oldest), so players gather in as few sessions as possible. Forza's game
@@ -1151,21 +1151,30 @@ class ForzaLive(asyncio.DatagramProtocol):
     # details and the host of rounds long gone).
 
     @staticmethod
-    def match_qos_size(record):
-        """The size of the QoS data at the end of a session record, or None."""
+    def match_record(record):
+        """Return the record for a search reply and whether it came with a description.
+
+        The client rejects a record cut inside any field (live_xmsg.cpp, ParseRecord).
+        Keep the whole QoS description when it fits. Otherwise send the ordinary no-QoS
+        form, still replacing any older description of this lobby. A host releasing its
+        QoS data before it withdraws leaves the last description in place for the members.
+        Ignore incomplete records.
+        """
         pos = SESSION_INFO_SIZE + 4
         try:
             pos += 1 + 13 * record[pos]
             pos += 1 + 8 * record[pos]
-            return struct.unpack_from(">H", record, pos)[0]
+            size = struct.unpack_from(">H", record, pos)[0]
         except (IndexError, struct.error):
-            return None
+            return None, False
+        end = pos + 2 + size
+        if end > len(record) or pos + 2 > MAX_MATCH_RECORD:
+            return None, False
+        if end > MAX_MATCH_RECORD:
+            return record[:pos] + bytes(2), True
+        return record[:end], bool(size)
 
     def note_lobby(self, key, record):
-        # A host that leaves its lobby stops describing it (its game releases the QoS data)
-        # before it withdraws: a record without a description is not one.
-        if not self.match_qos_size(record):
-            return
         tails = self.lobby_tails
         tails.pop(record[:8], None)
         tails[record[:8]] = (key, bytes(record[SESSION_INFO_SIZE + 4:]), time.monotonic())
@@ -1199,39 +1208,41 @@ class ForzaLive(asyncio.DatagramProtocol):
         return [f for f in found if self.match_slots(f[1])[1] > 0]
 
     def on_match(self, peer, kind, body):
-        if kind == MATCH_PUBLISH and body[0] in (2, 3, 4):
-            # op 2: standby (search key u32 + the record), op 4: the same from the player
-            # the game made the session's host, op 3: withdraw it
-            if body[0] == 3:
+        if kind == MATCH_PUBLISH:
+            if not body:
+                return
+            op = body[0]
+            if op == 0:  # withdraw our session
+                if getattr(peer, "match", None):
+                    log.info("match #%d %r withdrew its session", peer.id, peer.name)
+                peer.match = None
+                return
+            if op == 3:  # withdraw our standby record
                 peer.standby = None
                 peer.standby_host = False
-            else:
-                host = body[0] == 4
+                return
+            # op 1: hosted session, 2: standby, 4: standby of the game's new host.
+            # Each carries a search key u32 and one complete session record.
+            if op not in (1, 2, 4):
+                return
+            record, described = self.match_record(body[5:])
+            if record is None:
+                return
+            (key,) = struct.unpack_from(">I", body, 1)
+            if op in (2, 4):
+                host = op == 4
                 if host != getattr(peer, "standby_host", False):
                     log.info("match #%d %r %s the game's host of %s", peer.id, peer.name,
-                             "is now" if host else "is no longer", body[5:13].hex())
+                             "is now" if host else "is no longer", record[:8].hex())
                 world_host.note_host(peer, host)
                 peer.standby_host = host
-                (key,) = struct.unpack_from(">I", body, 1)
-                record = body[5:5 + MAX_MATCH_RECORD]
                 old = getattr(peer, "standby", None)
                 if not old or old[1][:8] != record[:8]:
                     log.info("match #%d %r is in %s (playlist %d)", peer.id, peer.name,
                              record[:8].hex(), key)
                 peer.standby = (key, record, old[2] if old and old[1][:8] == record[:8]
                                 else time.monotonic())
-                if self.describes_lobby(peer):
-                    self.note_lobby(key, record)
-            return
-        if kind == MATCH_PUBLISH:
-            # op u8: 0 withdraw, 1 publish (then search key u32 + the record)
-            if body[0] == 0:
-                if getattr(peer, "match", None):
-                    log.info("match #%d %r withdrew its session", peer.id, peer.name)
-                peer.match = None
             else:
-                (key,) = struct.unpack_from(">I", body, 1)
-                record = body[5:5 + MAX_MATCH_RECORD]
                 old = getattr(peer, "match", None)
                 since = old[2] if old and old[1][:8] == record[:8] else time.monotonic()
                 if (not old or old[0] != key
@@ -1240,6 +1251,7 @@ class ForzaLive(asyncio.DatagramProtocol):
                     log.info("match #%d %r hosts %s for playlist %d (%d/%d)", peer.id, peer.name,
                              record[:8].hex(), key, filled, filled + free)
                 peer.match = (key, record, since)  # since: when this session first appeared
+            if described and (op == 1 or self.describes_lobby(peer)):
                 self.note_lobby(key, record)
             return
         # search key u32, request number u32. Reply: request number u32, count u16, then
@@ -1269,7 +1281,7 @@ class ForzaLive(asyncio.DatagramProtocol):
         datagrams, entries, size = [], [], 6
         for p, record, _ in found[:MATCH_RESULTS_MAX]:
             entry = struct.pack(">IQH", p.id, p.xuid, len(record)) + record
-            if entries and size + len(entry) > 1400:
+            if entries and size + len(entry) > MATCH_RESULTS_BODY:
                 datagrams.append(entries)
                 entries, size = [], 6
             entries.append(entry)
@@ -1620,7 +1632,12 @@ class ForzaLive(asyncio.DatagramProtocol):
             now_m, now_w = time.monotonic(), time.time()
 
             def sess(s):
-                return None if not s else (s[0], bytes.fromhex(s[1]), now_m - (now_w - s[2]))
+                if not s:
+                    return None
+                # Older servers could save a record cut at byte 1300. The game
+                # republishes it with its next keep-alive.
+                record, _ = self.match_record(bytes.fromhex(s[1]))
+                return None if record is None else (s[0], record, now_m - (now_w - s[2]))
 
             for d in state["peers"]:
                 addr = (d["addr"][0], d["addr"][1])
@@ -1636,7 +1653,7 @@ class ForzaLive(asyncio.DatagramProtocol):
                 peer.features = d["features"]
                 peer.friends_ok = d.get("friends_ok", False)
                 peer.match, peer.standby = sess(d["match"]), sess(d["standby"])
-                peer.standby_host = d["standby_host"]
+                peer.standby_host = bool(peer.standby and d["standby_host"])
                 self.peers[peer.id] = peer
                 self.by_addr[addr] = peer
                 self.restored.add(peer.id)
