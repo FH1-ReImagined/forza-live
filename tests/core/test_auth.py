@@ -60,6 +60,11 @@ VECTOR_PUB = "03a107bff3ce10be1d70dd18e74bc09967e4d6309ba50d5f1ddc8664125531b8"
 VECTOR_SIGS = {
     MAIN: "f24472663146a0d6964c5ceb1d631bb15cf0cdb9f126aad2ba43ac700c1202e70c60dd512228f2bf4140d904bb755ba331cbf24446622161fbeb9fa84d33c60f",
     "my.server.example": "a89b4d608e6287a5c3c43d237b06e3c2ac922591cbda795b79f7011eca8f03f1608d170debc4a5a023c099c1746314708b278945b3589a83225ee3f80a9b6e03"}
+# V2 (ReImagined #924): the same call with X-Forza-Mods "drag-tires" (tools/test_live_signing.cpp
+# checks these too).
+VECTOR_V2_SIGS = {
+    MAIN: "4fe52cfdf2aa3802eb66c1487fa8f71fd829f3cc44ca2dc2d814adf49475b9d598bf1e9530d85ae6987d3da787cad5cc671f8321fd710bd3f715880f13f76607",
+    "my.server.example": "e3b81215b3d55c7efbe582ad42fadb9af3dc4706c5d609a721070bf287667cd262d453d5ec9523326e1526147819fe9b82e8bad1dfc66fcaf8f48b6c3a3f3b0f"}
 
 
 def reset_auth():
@@ -114,6 +119,41 @@ class SchemeTest(unittest.TestCase):
         # what a game sends a server without signed requests (never for a main name)
         self.assertEqual(auth.old_server_key(KEY, "my.server.example").hex(), "d809345837c85fbdd0453daf311b4ef6")
 
+    def test_v2_the_mods_line(self):
+        v = VECTOR
+        text = auth.request_canonical("POST", TITLE, MAIN, XUID, v["when"], v["nonce"],
+                                      dict(v["headers"], **{"x-forza-mods": "drag-tires"}), v["body"],
+                                      auth.TAG_V2)
+        v1 = auth.request_canonical("POST", TITLE, MAIN, XUID, v["when"], v["nonce"], v["headers"], v["body"])
+        self.assertEqual(text, b"FORZA-ED25519-V2" + v1[len(b"FORZA-ED25519-V1"):] + b"\ndrag-tires")
+        # a V1 call does not read X-Forza-Mods: its string stays V1's, byte for byte
+        self.assertEqual(auth.request_canonical("POST", TITLE, MAIN, XUID, v["when"], v["nonce"],
+                                                dict(v["headers"], **{"x-forza-mods": "drag-tires"}),
+                                                v["body"]), v1)
+        for name, sig in VECTOR_V2_SIGS.items():
+            header = auth.auth_header(SEED, name, XUID, "POST", TITLE, v["body"], v["headers"],
+                                      v["when"], v["nonce"], mods="drag-tires")
+            self.assertEqual(header, "FORZA-ED25519-V2 Server=%s, Xuid=0009000000000001, "
+                                     "Time=1700000000, Nonce=%s, Signature=%s" % (name, v["nonce"], sig))
+            parsed = auth.parse_header(header)
+            self.assertEqual((parsed["tag"], parsed["server"], parsed["signature"].hex()),
+                             (auth.TAG_V2, name, sig))
+        self.assertEqual(auth.parse_header(auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b""))["tag"],
+                         auth.TAG)
+
+    def test_mod_names(self):
+        self.assertEqual(auth.mod_names("drag-tires"), ("drag-tires",))
+        self.assertEqual(auth.mod_names(" B,a ,,a "), ("a", "b"))
+        self.assertEqual(auth.mod_names(""), ())
+        self.assertEqual(auth.mod_names(None), ())
+        self.assertEqual(auth.mod_names("m" * (auth.MAX_MODS + 1)), (auth.UNREADABLE_MODS,))
+        v1 = {auth.HEADER: auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b""),
+              auth.MODS_HEADER: "drag-tires"}
+        self.assertEqual(auth.signed_mods(v1), ())  # not signed: not the player's
+        v2 = {auth.HEADER: auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b"", mods="drag-tires"),
+              auth.MODS_HEADER: "drag-tires"}
+        self.assertEqual(auth.signed_mods(v2), ("drag-tires",))
+
     def test_server_names(self):
         for host, name in (("Forza-Reimagined.Playit.Plus", MAIN), ("forza.dyotson.dev:21200", "forza.dyotson.dev"),
                            ("[::1]:21200", "::1"), ("1.2.3.4", "1.2.3.4"), ("host.example.", "host.example")):
@@ -155,7 +195,8 @@ class Base(unittest.TestCase):
         return self.server.by_addr.get(addr), self.welcome(addr)
 
     def welcome(self, addr):
-        """(flags, server time, challenge) of the WELCOME just sent, or None without its auth part."""
+        """(flags, server time, challenge) of the WELCOME just sent, or None without its auth part.
+        Every WELCOME says the server takes V2 (W_MODS): the flags are returned without it."""
         for a, d in self.sent:
             if a == addr and d[4] == srv.WELCOME:
                 at = 5 + 14 + struct.unpack_from(">H", d, 5 + 12)[0] + 2
@@ -163,7 +204,8 @@ class Base(unittest.TestCase):
                 if not tail:
                     return None
                 self.assertEqual(tail[0], auth.BLOCK)
-                return tail[1], struct.unpack_from(">Q", tail, 2)[0], tail[10:26]
+                self.assertTrue(tail[1] & auth.W_MODS)
+                return tail[1] & ~auth.W_MODS, struct.unpack_from(">Q", tail, 2)[0], tail[10:26]
         return None
 
     def notices(self):
@@ -293,6 +335,22 @@ class SignedCallTest(Base):
         self.assertEqual(self.status(self.race_stats(1, name="some.other.name")), (2, 5))
         self.assertEqual(self.last_race()["userFinishPosition"], 2)
         self.assertEqual(auth.COUNTS["refused name"], 1)
+
+    def test_a_v2_call_is_the_player_s(self):
+        """A V2 call (ReImagined #924) is checked as V1 is: the mods line is signed too."""
+        def v2(headers, b, mods="drag-tires", sent="drag-tires"):
+            headers[auth.HEADER] = auth.auth_header(SEED, MAIN, XUID, "POST", TITLE, b, headers,
+                                                    mods=mods)
+            headers[auth.MODS_HEADER] = sent
+            return b
+        self.assertEqual(self.status(self.race_stats(3, tamper=v2)), (0, 0))
+        self.assertEqual(self.last_race()["userFinishPosition"], 3)
+        # the mods changed (or dropped) on the way: not the player's call
+        for sent in ("", "other-mod"):
+            self.assertEqual(self.status(self.race_stats(
+                1, tamper=lambda h, b, s=sent: v2(h, b, sent=s))), (2, 5))
+        self.assertEqual(self.last_race()["userFinishPosition"], 3)
+        self.assertEqual(auth.COUNTS["refused signature"], 2)
 
     def test_reads_are_answered_as_today(self):
         for kw in ({}, {"seed": bytes([9] * 32)}, {"when": 0}, {"seed": None}):
@@ -426,6 +484,15 @@ class SignedCallTest(Base):
 
 
 class UdpSignInTest(Base):
+    def test_every_welcome_says_it_takes_v2(self):
+        """W_MODS (0x10, ReImagined #924): a game sends V2 only to a server that says this."""
+        self.assertEqual(auth.W_MODS, 0x10)
+        self.assertFalse(auth.W_MODS & (auth.W_BOUND | auth.W_PROVEN | auth.W_CHECKED | auth.W_LEGACY))
+        self.hello(b"")
+        d = next(d for a, d in self.sent if d[4] == srv.WELCOME)
+        tail = d[5 + 14 + struct.unpack_from(">H", d, 5 + 12)[0] + 2:]
+        self.assertEqual(tail[1], auth.W_MODS)  # an unbound XUID: that flag alone
+
     def test_the_welcome_has_the_time_and_a_challenge(self):
         peer, (flags, when, nonce) = self.hello(b"")
         self.assertFalse(peer.friends_ok)

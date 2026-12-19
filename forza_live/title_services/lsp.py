@@ -549,7 +549,8 @@ def user_write_race_stats(xuid, body):
              "" if caller_trusted() else " (unverified caller)")
     if caller_trusted():  # what the player's last co-op round paid online (coop_ledger)
         coop_ledger.LEDGER.race_written(xuid, stats["onlineWinnings"])
-        objectives.race(xuid, stats, race_class(body, pos))  # daily and weekly challenges
+        if not scores.unranked_mod():  # a mod of UNRANKED_MODS on: no challenge step
+            objectives.race(xuid, stats, race_class(body, pos))  # daily and weekly challenges
     if stats["hopperId"] in WORLD_HOPPERS:
         world.WORLDS.result(xuid, stats["userFinishPosition"], stats["maxPlaces"],
                             stats["finished"], session=stats["sessionId"],
@@ -974,7 +975,9 @@ def service_call(headers, body, server=None, http_method="POST", path="/Services
         rooms.left_out(kind, "%s.%s" % (short, method), found, xuid)
     token = _caller.set(state)
     signed = _signed.set(state == TRUSTED and auth.HEADER in headers)
-    source = scores.set_source(state == TRUSTED, client_build(headers))  # rows' tags (#517)
+    # rows' tags (#517), and the mods a V2 signature names (the boards, ReImagined #924)
+    source = scores.set_source(state == TRUSTED, client_build(headers),
+                               auth.signed_mods(headers) if state == TRUSTED else ())
     in_world = rooms.set_call(found, xuid)  # what a call that stays must not keep (rooms.py)
     try:
         return fn(xuid, body)
