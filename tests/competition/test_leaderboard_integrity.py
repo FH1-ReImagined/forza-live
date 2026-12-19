@@ -563,6 +563,32 @@ class ModRowTest(Base):
         _, done = self.admin("POST", "/admin/scores/rank", server="main-1")
         self.assertNotIn("skipped", done)
 
+    def test_rank_leaves_a_modded_row_kept_for_the_start_check_off_the_boards(self):
+        """--score-tokens enforce keeps a too-fast modded lap as "start: ", not "mod: ": ranking
+        the failed start checks must not put it on the board. The list shows its mods."""
+        from forza_live.competition import score_token
+        self.addCleanup(setattr, score_token, "MODE", score_token.MODE)
+        score_token.MODE = "enforce"
+        self.clock.race(score_token.NO_START_GRACE)
+        with self.assertLogs("forza-live", "WARNING"):
+            self.submit(A_XUID, 60.0, mods=("car-pack", "drag-tires"))   # no start
+            self.submit(B_XUID, 70.0)                                    # no start, no mod
+            self.submit(C_XUID, 80.0, mods=("car-pack",))                # a mod that ranks
+        kept = self.unranked()
+        self.assertEqual({r for _, r in kept.values()}, {"start: no start"})
+        _, listed = self.admin("GET", "/admin/scores", reason="start")
+        self.assertEqual({r["xuid"]: r["mods"] for r in listed["rows"]},
+                         {"%016X" % A_XUID: "car-pack,drag-tires", "%016X" % B_XUID: None,
+                          "%016X" % C_XUID: "car-pack"})
+        code, done = self.admin("POST", "/admin/scores/rank", reason="start")
+        self.assertEqual((code, done["matched"], done["changed"], done["skipped"]), (200, 3, 2, 1))
+        self.assertEqual([(t, s) for t, s, _ in self.rows()],
+                         [("DriverB", 70.0), ("DriverC", 80.0)])
+        self.assertEqual(self.unranked(), {"%016X" % A_XUID: (60.0, "start: no start")})
+        # a broad filter leaves it too
+        _, done = self.admin("POST", "/admin/scores/rank", player="%016X" % A_XUID)
+        self.assertEqual((done["changed"], done["skipped"]), (0, 1))
+
     def test_a_signed_modded_result_is_the_players_own(self):
         """firstScore (the website link, its likes): a modded result is signed by the player's
         key, so it counts, the 1000 Club medal too; not a too-fast one with the start check on."""

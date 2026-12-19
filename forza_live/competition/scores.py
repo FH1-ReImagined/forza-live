@@ -621,6 +621,14 @@ def is_mod_row(entry):
     return bool(entry) and entry.get("unranked", "").startswith("mod: ")
 
 
+def driven_with_mod(entry):
+    """A result driven with a mod of UNRANKED_MODS, whatever it was kept off the boards for: a
+    row kept for the mod, or one kept for review (the start check) whose mods name one. It is
+    never ranked (admin_change)."""
+    return is_mod_row(entry) or \
+        any(m in UNRANKED_MODS for m in (entry.get("mods") or "").split(","))
+
+
 def for_review(reason):
     """A reason that puts a result up for review: a refused ghost, the start check, an operator.
     Not a mod (the player's own choice) nor an unverified caller (anyone can send one)."""
@@ -1368,7 +1376,8 @@ def get_time_trials(xuid, body):
 #   GET  /admin/scores?<filters>         the matching rows (at most ADMIN_LIST_MAX), their count
 #   POST /admin/scores/unrank?<filters>  ranked rows off the boards, kept for review (and ghosts)
 #   POST /admin/scores/rank?<filters>    unranked rows back on their boards, where better than
-#                                        the player's row there (a kept ghost that passes too)
+#                                        the player's row there (a kept ghost that passes too);
+#                                        never one driven with a mod of UNRANKED_MODS
 #   POST /admin/scores/delete?<filters>  rows and their ghosts removed
 # Filters: server, build ("none": rows from before the tags), verified (0 or 1), player (an XUID in
 # hex), board ("3:199:0" or the public id, event-199), reason (part of an unranked row's reason),
@@ -1427,7 +1436,7 @@ def admin_row(where, key, entry):
             "carId": entry.get("carId"), "classId": entry.get("carClassId"),
             "submitted": entry.get("submitted"), "server": entry.get("server"),
             "build": entry.get("build"), "verified": entry.get("verified"),
-            "unranked": entry.get("unranked"),
+            "unranked": entry.get("unranked"), "mods": entry.get("mods"),
             "ghost": entry.get("ghostFileId", -1) >= 0 or bool(entry.get("reviewGhost"))}
 
 
@@ -1459,7 +1468,7 @@ def admin_change(action, key, where, entry):
                      "unranked one of the player's is kept)", entry["xuid"], entry["score"], key)
         return True
     if action == "rank" and where == "unranked":
-        if is_mod_row(entry):  # driven with a mod: never a ranked result (admin() says so)
+        if driven_with_mod(entry):  # never a ranked result, whatever its reason (admin() says so)
             return False
         board = STORE.board(*(int(v) for v in key.split(":")), create=True)
         if board is None:
@@ -1512,7 +1521,7 @@ def admin(method, path, query):
         return 400, "application/json", json.dumps(
             {"error": "a change needs a filter: " + ", ".join(ADMIN_FILTERS)}).encode()
     changed = sum(admin_change(action, key, where, entry) for where, key, entry in rows)
-    modded = sum(1 for where, _, entry in rows if where == "unranked" and is_mod_row(entry)) \
+    modded = sum(1 for where, _, entry in rows if where == "unranked" and driven_with_mod(entry)) \
         if action == "rank" else 0
     if changed:
         STORE.save()
@@ -1524,8 +1533,8 @@ def admin(method, path, query):
     done = {"action": action, "matched": len(rows), "changed": changed}
     if modded:
         done["skipped"] = modded
-        done["note"] = ("%d unranked rows kept for a mod (reason \"mod: ...\") stay off the boards: "
-                        "a mod's results never rank" % modded)
+        done["note"] = ("%d unranked rows driven with a mod (their \"mods\", whatever the reason) "
+                        "stay off the boards: a mod's results never rank" % modded)
     return 200, "application/json", json.dumps(done).encode()
 
 

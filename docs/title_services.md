@@ -87,8 +87,8 @@ result does replace an `unverified` row (one from before the player signed in he
 the mod is on that row counts as the player's best, so the game does not send every faster
 modded lap again. An `unverified` row needs no signature, so anyone can send one with the
 player's XUID: a forged fast one holds back that player's modded laps (not their ranked ones),
-as it did before; an operator can delete it (`/admin/scores/delete`). `/admin/scores/rank` leaves `mod: ` rows unranked and says how many it skipped
-(`skipped`, `note`). An `X-Forza-Mods` without a V2 signature is ignored.
+as it did before; an operator can delete it (`/admin/scores/delete`). `/admin/scores/rank` leaves every row driven
+with such a mod unranked, a `start: ...` one too, and says how many it skipped (`skipped`, `note`). An `X-Forza-Mods` without a V2 signature is ignored.
 Any other server gets V1, byte for byte. Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.

@@ -421,7 +421,7 @@ RENDER.bans = async function () {
 // ---- Scores ----
 
 function scoreTable(rows, after) {
-  return table(rows, ["state", "board", [r => playerLink(r.xuid, r.gamertag || r.xuid), "player"], "score", "carId", "classId", "submitted", "server", "build", "verified", "unranked", "ghost"], r => {
+  return table(rows, ["state", "board", [r => playerLink(r.xuid, r.gamertag || r.xuid), "player"], "score", "carId", "classId", "submitted", "server", "build", "verified", "unranked", "mods", "ghost"], r => {
     const filters = {player: r.xuid, board: r.board, state: r.state};
     return r.state === "ranked"
       ? [button("Unrank", () => act("scores/unrank", {filters: filters}, "Take this row off its board (kept for review)?", after), "small"),

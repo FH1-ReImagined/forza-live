@@ -432,8 +432,9 @@ migration: the existing rows have no tags, show as before and are found with `bu
 - `POST /admin/scores/unrank?<filters>`: ranked rows off the boards, kept for review with
   their ghosts;
 - `POST /admin/scores/rank?<filters>`: unranked rows back on their boards, where they are
-  better than the player's row there (a kept ghost too, when it passes the checks). Rows kept
-  for a mod (reason `mod: ...`) stay unranked: the reply counts them as `skipped`;
+  better than the player's row there (a kept ghost too, when it passes the checks). Rows driven
+  with a mod that keeps results off the boards stay unranked, whatever their reason (`mod: ...`,
+  or `start: ...` for a too-fast modded lap): the reply counts them as `skipped`;
 - `POST /admin/scores/delete?<filters>`: rows and their ghosts removed.
 
 Filters: `server`, `build` (`none`: the rows from before the tags), `verified` (0 or 1),
@@ -441,9 +442,11 @@ Filters: `server`, `build` (`none`: the rows from before the tags), `verified` (
 row's reason), and `state` (`ranked`, `unranked` or `all`, the default). A change needs a
 filter besides `state`, and a browser's cross-origin request (an `Origin` header) is refused.
 An unranked row's reason is `unverified`, `operator`, `ghost: ...` (a Rivals ghost that failed
-its checks) or `start: ...` (a result faster than the time since its event started, or with no
-start: [which results count](website-data.md#which-results-count)); `reason=start` finds the
-last kind.
+its checks), `start: ...` (a result faster than the time since its event started, or with no
+start: [which results count](website-data.md#which-results-count)) or `mod: ...` (driven with a
+gameplay mod that changes results, such as the drag tires); `reason=start` and `reason=mod` find
+the last two kinds. A row's `mods` are the gameplay mods that were on, as the player's game signed
+them.
 To take a bad build off the boards:
 `curl -X POST -H "X-Admin-Token: <token>" "http://host:21201/admin/scores/unrank?build=0.2.1/tu4"`.
 
@@ -809,6 +812,8 @@ the stop was lost: the server ran on until Docker killed it 20 s later, without 
 Everything the server keeps (players, friends, clubs, scores, photos, designs, moderation lists) is in the data folder. Stop the server for a moment so every file is complete, copy the folder, and start it again (the commands are in the [hosting guide](hosting.md#keeping-it-running)). To restore a backup, stop the server, replace the data folder with the backup's, and start it.
 
 To roll back a bad update, check out the previous version of this repository, rebuild with `docker compose up -d --build`, and restore the data folder from before the update if the new version changed what it keeps. Before going back to a version from before the scores' journal, or from before the notifications' journal, put each journal in its file first ([scores on disk](#scores-on-disk) and [notifications on disk](#notifications-on-disk) have the commands). Before going back to a server without PROXY protocol support, turn the tunnel's PROXY setting off first ([configuration](configuration.md#proxy-protocol-v2-hole-punching-through-the-tunnel)).
+
+A version from before signed mods (the `X-Forza-Mods` line, [title services](title_services.md)) does not ask the game for them, so results driven with the drag tires are ranked while it runs, with nothing that marks them. Its `/admin/scores/rank` also ranks the rows kept for a mod, so give it no filter that matches them. After the rollback, check `GET /admin/scores?reason=mod`: the rows kept for a mod should still be there and unranked. A kept row that was ranked meanwhile still shows its `mods` in `GET /admin/scores?state=ranked` once this version runs again, and can be unranked or deleted then.
 
 ### The previous copies (`.bak`)
 
