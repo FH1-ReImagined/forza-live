@@ -232,9 +232,10 @@ playlist's search settings into its online game object when the playlist is pick
 (`+2016` min players to launch, `+2020`/`+2024` the intermission times).
 
 `--world-free-roam-rivals 2` adds two CPU rivals to the built-in Horizon World
-free-roam round. The default is 0. The game manages the rivals as shared CPU
-players in the session, so they occupy two of its player slots when both are
-present. This setting applies only to the built-in Horizon World round.
+free-roam round. The default is 0 and supported counts are 0 through 4.
+The game manages the rivals as shared CPU players in the session, so each
+active rival occupies one of the eight player slots. This setting applies
+only to the built-in Horizon World round.
 A custom `hoppers/3.xml` still controls its own `MaxAIPlayers`.
 
 `GetGameOptions` returns `gameOptionsXml`: the round's options in the format of the game's
@@ -393,6 +394,12 @@ What could hide a public lobby, fixed:
   as many datagrams as it needs (up to 25 sessions; bit 15 of the count means another
   datagram follows), and the client waits for the last. Older clients read the first.
   Tested with a second lobby: both listed.
+- Each record stays in one reply. A 1,400-byte reply body has room for 1,380 bytes
+  after its 6-byte header and the session's 14-byte header. The server used to cut
+  records at 1,300 bytes, which made the client skip the whole lobby when the QoS
+  length exceeded the bytes left. If a complete record exceeds 1,380 bytes the
+  server lists the lobby without its QoS details. It ignores incomplete records,
+  including any cut records saved before an upgrade, until the game republishes.
 
 A player whose game never hears from the server sees "No Sessions Found" too (#69: its log
 has `no answer from <server> yet` and no `signed in to`): see "Without a server answer" below.

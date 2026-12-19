@@ -12,14 +12,16 @@ from tests.support import FakeTransport
 INFECTED, KING = 5, 7  # Find Custom Game's search keys: the game type (property 0x10000030)
 
 
-def record(session_id, details, filled=1, game_type=INFECTED):
+def record(session_id, details, filled=1, game_type=INFECTED, properties=1, contexts=0):
     """A session record: XSESSION_INFO (the session id first), the public slots, the user
-    properties (0x10000030 = the game type), no contexts, then the QoS data (Find Custom
+    properties (0x10000030 = the game type), contexts, then the QoS data (Find Custom
     Game's details; here just a label)."""
     info = bytearray(srv.SESSION_INFO_SIZE)
     info[:8] = session_id
-    props = bytes([1]) + struct.pack(">IB", 0x10000030, 1) + struct.pack(">I", game_type) + bytes(4)
-    return (bytes(info) + bytes([8, 0, filled, 0]) + props + bytes([0])
+    props = b"".join(struct.pack(">IBII", 0x10000030 + i, 1, game_type, 0)
+                     for i in range(properties))
+    return (bytes(info) + bytes([8, 0, filled, 0, properties]) + props + bytes([contexts])
+            + b"".join(struct.pack(">II", 0x8000 + i, i) for i in range(contexts))
             + struct.pack(">H", len(details)) + details)
 
 
@@ -47,28 +49,92 @@ class LobbyDetailsTest(unittest.TestCase):
         body = bytes([4 if game_host else 2]) + struct.pack(">I", key) + record(sid, details, 1, key)
         self.server.on_match(peer, srv.MATCH_PUBLISH, body)
 
-    def search(self, peer, key):
-        """[(player id, session id, details)] of the sessions a search for key answers."""
+    def search_records(self, peer, key):
+        """Read every result like the client, checking the datagram and record boundaries."""
         self.transport.sent.clear()
         self.server.on_match(peer, srv.MATCH_SEARCH, struct.pack(">II", key, 7))
         found = []
-        for addr, data in self.transport.sent:
+        self.assertTrue(self.transport.sent)
+        for i, (addr, data) in enumerate(self.transport.sent):
+            self.assertEqual((addr, data[4]), (peer.addr, srv.MATCH_RESULTS))
             body = data[5:]
-            count = struct.unpack_from(">H", body, 4)[0] & 0x7FFF
+            self.assertLessEqual(len(body), 1400)
+            request, count = struct.unpack_from(">IH", body)
+            self.assertEqual(request, 7)
+            self.assertEqual(bool(count & 0x8000), i + 1 < len(self.transport.sent))
             pos = 6
-            for _ in range(count):
+            for _ in range(count & 0x7FFF):
                 pid, _, length = struct.unpack_from(">IQH", body, pos)
                 rec = body[pos + 14:pos + 14 + length]
-                found.append((pid, rec[:8], rec[-self.details_size(rec):]))
+                self.assertEqual(len(rec), length)
+                found.append((pid, rec, self.details(rec)))
                 pos += 14 + length
+            self.assertEqual(pos, len(body))
         return found
 
-    @staticmethod
-    def details_size(rec):
+    def search(self, peer, key):
+        return [(pid, rec[:8], details) for pid, rec, details in self.search_records(peer, key)]
+
+    def details(self, rec):
         pos = srv.SESSION_INFO_SIZE + 4
         pos += 1 + 13 * rec[pos]
         pos += 1 + 8 * rec[pos]
-        return struct.unpack_from(">H", rec, pos)[0]
+        size = struct.unpack_from(">H", rec, pos)[0]
+        self.assertEqual(pos + 2 + size, len(rec))
+        return rec[pos + 2:]
+
+    def test_whole_records_through_the_last_byte_of_a_reply(self):
+        owner, searcher = self.player("A"), self.player("B")
+        for op in (1, 2, 4):
+            for size in (1299, 1300, 1301, 1302, 1379, 1380):
+                with self.subTest(op=op, size=size):
+                    # The client can publish up to 32 properties, 32 contexts and 1000
+                    # bytes of QoS. 18 properties and 1000 QoS bytes used to lose two.
+                    contexts = 10 if size > 1302 else 0
+                    details = b"Q" * (size - 68 - 18 * 13 - contexts * 8)
+                    rec = record(struct.pack(">Q", op), details, properties=18, contexts=contexts)
+                    self.assertEqual(len(rec), size)
+                    body = struct.pack(">BI", op, INFECTED) + rec
+                    self.server.on_match(owner, srv.MATCH_PUBLISH, body)
+                    self.assertEqual(self.search_records(searcher, INFECTED),
+                                     [(owner.id, rec, details)])
+            self.server.on_match(owner, srv.MATCH_PUBLISH, bytes([0 if op == 1 else 3]))
+
+    def test_oversize_details_are_omitted_whole_and_other_lobbies_still_fit(self):
+        a, b, c, d = (self.player(name) for name in "ABCD")
+        self.host(a, b"lobby009", INFECTED, b"old")
+        self.standby(b, b"lobby009", INFECTED, b"old")
+        # 6 bytes of reply header + 14 bytes of entry header leave 1380 bytes.
+        rec = record(b"lobby009", b"Q" * 999, game_type=KING, properties=18, contexts=10)
+        self.assertEqual(len(rec), 1381)
+        self.server.on_match(a, srv.MATCH_PUBLISH, struct.pack(">BI", 1, KING) + rec)
+        no_details = record(b"lobby009", b"", game_type=KING, properties=18, contexts=10)
+        self.assertEqual(self.search_records(d, KING), [(a.id, no_details, b"")])
+        self.server.drop(a, "left")
+        self.host(c, b"lobby010", KING, b"C" * 1000, filled=2)
+        self.assertEqual(self.search(d, KING), [(c.id, b"lobby010", b"C" * 1000),
+                                               (b.id, b"lobby009", b"")])
+        self.assertEqual(len(self.transport.sent), 2)
+        self.assertEqual(self.search(d, INFECTED), [])
+
+    def test_two_sessions_fill_a_reply_exactly_then_split_one_byte_later(self):
+        a, b, c = (self.player(name) for name in "ABC")
+        self.host(a, b"lobby012", KING, b"A" * 602, filled=2)
+        for size, count in ((602, 1), (603, 2)):
+            self.host(b, b"lobby013", KING, b"B" * size)
+            self.assertEqual(self.search(c, KING), [(a.id, b"lobby012", b"A" * 602),
+                                                   (b.id, b"lobby013", b"B" * size)])
+            self.assertEqual(len(self.transport.sent), count)
+
+    def test_incomplete_publication_does_not_replace_the_last_valid_record(self):
+        a, b = self.player("A"), self.player("B")
+        self.host(a, b"lobby011", KING, b"valid")
+        rec = record(b"lobby011", b"Q" * 1000, properties=18, contexts=2)
+        for end in (65, 300, 317, 1300):
+            body = struct.pack(">BI", 1, INFECTED) + rec[:end]
+            self.server.on_match(a, srv.MATCH_PUBLISH, body)
+            self.assertEqual(self.search(b, KING), [(a.id, b"lobby011", b"valid")])
+            self.assertEqual(self.search(b, INFECTED), [])
 
     def test_a_lobby_whose_host_left_is_listed_as_its_host_last_described_it(self):
         a, b, c = self.player("A"), self.player("B"), self.player("C")
