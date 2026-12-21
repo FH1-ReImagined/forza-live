@@ -272,33 +272,118 @@ class AllowList(Base):
         self.assertEqual(r.manifest, {})
 
     def test_markup_in_the_shown_fields(self):
-        def toml(value):
-            return ("name = %s\n" % json.dumps(value)).encode()
-        for value in ("thanks <3", "a < b", "x>y", "speed > 200 km/h", "<", "1 <= 2", "&lt;b&gt;", "<-- here"):
+        def toml(value, key="name"):
+            return (("" if key == "name" else 'name = "x"\n') + "%s = %s\n" % (key, json.dumps(value, ensure_ascii=False))).encode()
+        # A < that cannot start a tag, a lone >, and entities other than character references.
+        for value in ("thanks <3", "x>y", "speed > 200 km/h", "<", "1 <= 2", "C<->D", "<-- here", "&lt;b&gt;",
+                      "R&D", "Tom & Jerry", "&amp;"):
             with self.subTest(value=value):
                 r = self.check(make_zip(dict(MOD, **{"mod.toml": toml(value)})))
                 self.assertTrue(r.ok, r.reason)
-        for value in ("<b>", "</b>", "<!--", "<?xml", "<B", "a <img src=x> b", "big<span>"):
+        # A < before a letter, /, ! or ?, also after spacing (Qt reads those as tags too); a < and
+        # a space before a word is refused even where Qt would find no tag ("a < b").
+        for value in ("<b>", "</b>", "<!--", "<?xml", "<B", "a <img src=x> b", "big<span>", "< b>bold",
+                      "<\u00a0b>x", "<\u3000b>x", "<\tb>x", "a < b"):
             with self.subTest(value=value):
                 r = self.refused(make_zip(dict(MOD, **{"mod.toml": toml(value)})), "its name looks like markup")
                 self.assertIn("write it without the <", r.reason)
+        self.refused(make_zip(dict(MOD, **{"mod.toml": toml("<\nb>bold", "description")})),
+                     "its description looks like markup")
+        # Character references, which bring back any character once the line is read as markup.
+        for value in ("&lt; a &#x202E;abc", "&#8238;", "a&#65;"):
+            with self.subTest(value=value):
+                r = self.refused(make_zip(dict(MOD, **{"mod.toml": toml(value)})), "its name has a character reference")
+                self.assertIn("write the character itself, or leave it out", r.reason)
+
+    def test_markup_in_the_launchers_summary_line(self):
+        def toml(**fields):
+            return "".join("%s = %s\n" % (k, json.dumps(v, ensure_ascii=False)) for k, v in fields.items()).encode()
+        # Each field alone passes; joined as the launcher shows them ("name version by author"),
+        # they make a tag.
+        r = self.refused(make_zip(dict(MOD, **{"mod.toml": toml(name="Roads <", version="b>bold")})),
+                         "as the launcher shows them on one line, look like markup")
+        self.assertIn("write them without the <", r.reason)
+        self.refused(make_zip(dict(MOD, **{"mod.toml": toml(name="x", version="2 <", author="b>")})), "on one line")
+        # A < at the end before "by <author>" counts as a < before a word too.
+        self.refused(make_zip(dict(MOD, **{"mod.toml": toml(name="Roads <", author="Sam")})), "on one line")
+        for fields in ({"name": "<", "version": "1.0"}, {"name": "Roads <", "version": "2"}, {"version": "<"}):
+            with self.subTest(fields=fields):
+                r = self.check(make_zip(dict(MOD, **{"mod.toml": toml(**fields)})))
+                self.assertTrue(r.ok, r.reason)
+        self.assertEqual(hub_check.summary_line({"name": " A ", "version": 2, "author": "Sam"}), "A 2 by Sam")
+        self.assertEqual(hub_check.summary_line({"author": "Sam"}, "Folder"), "Folder by Sam")
+
+    @unittest.skipUnless(os.environ.get("FORZA_GAME_REPO"), "FORZA_GAME_REPO: the game's repository")
+    def test_the_summary_line_is_the_launchers(self):
+        sys.path.insert(0, os.path.join(os.environ["FORZA_GAME_REPO"], "launcher"))
+        from forza_launcher import mods, texture_packs
+        for info in ({"name": "Roads", "version": "1.2", "author": "Sam"}, {"name": "Roads"}, {"author": "Sam"},
+                     {"version": "2", "author": "Sam"}, {"name": "A <", "version": "b>"}):
+            with self.subTest(info=info):
+                fields = {k: str(v).strip() for k, v in info.items()}
+                self.assertEqual(hub_check.summary_line(info, "Folder"), mods.Mod(folder="Folder", **fields).summary())
+                self.assertEqual(hub_check.summary_line(info, "Folder"),
+                                 texture_packs.Pack(folder="Folder", **fields).summary())
 
     def test_hidden_characters_in_the_shown_fields(self):
         def toml(key, value):
-            return (("" if key == "name" else 'name = "x"\n') + "%s = %s\n" % (key, json.dumps(value))).encode()
-        for key, value in (("name", "A\u202eB"), ("name", "A\u0007C"), ("author", "Sam\u200b"),
-                           ("version", "1\ufeff"), ("name", "a\ue000"), ("name", "two\nlines"),
-                           ("name", "a\tb"), ("description", "a\tb"), ("description", "a\u2066b"),
-                           ("description", "a\rb")):
+            return (("" if key == "name" else 'name = "x"\n') + "%s = %s\n" % (key, json.dumps(value, ensure_ascii=False))).encode()
+        refused = (
+            ("name", "A\u202eB", "the character right-to-left override (U+202E)"),
+            ("name", "A\u0007C", "a control character (U+0007)"),
+            ("author", "Sam\u200b", "the character zero width space (U+200B)"),
+            ("version", "1\ufeff", "the character zero width no-break space (U+FEFF)"),
+            ("name", "a\ue000", "a private-use character (U+E000)"),
+            ("name", "two\nlines", "a control character (U+000A)"),
+            ("name", "a\tb", "a tab (U+0009)"), ("version", "1\t2", "a tab"), ("author", "a\tb", "a tab"),
+            ("description", "a\u2066b", "left-to-right isolate"), ("description", "a\rb", "U+000D"),
+            ("name", "Dy\u200dotson", "a zero-width joiner (U+200D)"),       # inside Latin text
+            ("name", "\u200d\U0001F308", "a zero-width joiner"),             # with nothing before it
+            ("name", "caf\u00e9\u200cx", "a zero-width non-joiner (U+200C)"),  # an ASCII letter after it
+            ("name", "\U0001F3F4\U000E0067\U000E0062\U000E0065\U000E006E\U000E0067\U000E007F",
+             "the character tag latin small letter g"),                       # a flag of tag characters
+            ("name", "co\u00adop", "the character soft hyphen"),
+            ("name", "a\u200eb", "the character left-to-right mark"),
+            ("author", "\u0627\u061c\u0628", "the character arabic letter mark"),
+            ("name", "a\u2028b", "the character line separator (U+2028)"),
+            ("version", "1\u20292", "the character paragraph separator (U+2029)"),
+            ("description", "one\u2028two", "line separator"),
+        )
+        for key, value, words in refused:
             with self.subTest(key=key, value=value):
-                self.refused(make_zip(dict(MOD, **{"mod.toml": toml(key, value)})),
-                             "its %s has an invisible or control character" % key)
-        for value in ("one\ntwo", "one\r\ntwo", "caf\u00e9 \u65e5\u672c"):
-            with self.subTest(value=value):
-                r = self.check(make_zip(dict(MOD, **{"mod.toml": toml("description", value)})))
+                r = self.refused(make_zip(dict(MOD, **{"mod.toml": toml(key, value)})), "its %s has " % key)
+                self.assertIn(words, r.reason)
+                self.assertIn("take it out", r.reason)
+        family = "\U0001F468\u200d\U0001F469\u200d\U0001F467"
+        rainbow = "\U0001F3F3\ufe0f\u200d\U0001F308"
+        persian = "\u0645\u06cc\u200c\u062e\u0648\u0627\u0647\u0645"
+        for key, value in (("name", family), ("author", rainbow), ("name", persian), ("description", "one\ntwo"),
+                           ("description", "one\r\ntwo"), ("description", "a\tb"), ("name", "caf\u00e9 \u65e5\u672c")):
+            with self.subTest(key=key, value=value):
+                r = self.check(make_zip(dict(MOD, **{"mod.toml": toml(key, value)})))
                 self.assertTrue(r.ok, r.reason)
+        # The website's copy keeps the joiners where they pass, and makes a tab one space.
+        r = self.check(make_zip(dict(MOD, **{"mod.toml": toml("description", persian + "\t" + family)})))
+        self.assertEqual(r.manifest["description"], persian + " " + family)
         # Text the launcher does not show may hold anything.
         self.assertTrue(self.check(make_zip(dict(MOD, **{"mod.toml": toml("notes", "a\u202eb\u0007")}))).ok)
+
+    def test_the_listing_takes_the_manifest_the_launcher_shows(self):
+        # The launcher's find_root goes down single folders to the first with pack.toml or a texture.
+        deep = {"a/b/pack.toml": b'name = "Deep roads"\n', "a/b/0123456789abcdef.dds": dds()}
+        r = self.check(make_zip(deep), "pack")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(r.manifest, {"name": "Deep roads"})
+        r = self.check(make_zip(dict(deep, **{"a/LICENSE.txt": b"CC-BY\n"})), "pack")   # files do not stop it
+        self.assertEqual(r.manifest, {"name": "Deep roads"})
+        # A texture at the top: the launcher stays there, and so does the listing.
+        r = self.check(make_zip(dict(deep, **{"a/fedcba9876543210.dds": dds()})), "pack")
+        self.assertEqual(r.manifest, {})
+        # Two folders: it stops above them.
+        r = self.check(make_zip(dict(deep, **{"a/c/fedcba9876543210.dds": dds()})), "pack")
+        self.assertEqual(r.manifest, {})
+        self.assertEqual(hub_check.launcher_pack_root(["b/pack.toml", "b/x.dds"]), "b/")
+        self.assertEqual(hub_check.launcher_pack_root(["pack.toml", "b/x.dds"]), "")
 
     def test_how_many_manifests(self):
         def pack(n):  # PACK's own pack.toml and n - 1 more in folders
@@ -506,6 +591,13 @@ class Worker(Base):
         self.run_once()
         mod = mods.install(self.root / "checked" / "OOOOOOOOOOOO.zip", self.root / "mods2")
         self.assertEqual((mod.folder, mod.name, mod.files, mod.problem), ("Better-title", "Better title", 3, ""))
+        # A pack one folder deeper: the launcher shows the nested pack.toml's name, and the listing has it too.
+        self.job("PPPPPPPPPPPP", make_zip({"a/b/pack.toml": b'name = "Deep roads"\n', "a/b/0123456789abcdef.dds": dds()}),
+                 kind="pack", title="Deep")
+        self.run_once()
+        self.assertEqual(self.result("PPPPPPPPPPPP")["manifest"], {"name": "Deep roads"})
+        pack = texture_packs.install(self.root / "checked" / "PPPPPPPPPPPP.zip", self.root / "textures2")
+        self.assertEqual((pack.name, pack.files, pack.problem), ("Deep roads", 1, ""))
 
 
 if __name__ == "__main__":

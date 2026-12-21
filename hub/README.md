@@ -71,12 +71,20 @@ The accounts service's side (the routes, the admin, the settings) is in
      16384 px at most, length); `.dds`/`.png` files under a mod's `media/` that are not images;
      a `mod.toml` or `pack.toml` (every one, of either kind, in any folder: the launcher may
      read one that is not the kind's own) that is not UTF-8 TOML of 64 KB at most, or whose
-     name, version, author or description (what the launcher shows) has markup (a `<` before a
-     letter, `/`, `!` or `?`; `<3` and `a > b` pass) or a control or invisible character (bidi
-     controls, zero-width and private-use characters; a line break only in the description).
-     More than 16 such files are refused before any is read. Only the kind's own top manifest
-     gives the listing its text, cleaned and cut for the website; the clean zip keeps the
-     uploader's own file.
+     name, version, author or description (what the launcher shows) has:
+     - markup: a `<` before a letter, `/`, `!` or `?`, also with spacing between them (`< b>`),
+       in each field and in the line the launcher joins them into ("name version by author").
+       `<3`, `1 <= 2` and `a > b` pass; `a < b` does not;
+     - a character reference (`&#...;`); `&lt;`, `&amp;` and `R&D` pass;
+     - a control, format, private-use or line-separator character (bidi controls, soft
+       hyphens, tag characters, U+2028). A zero-width joiner or non-joiner passes between two
+       visible characters that are not ASCII (emoji sequences, Persian and Indic words); a line
+       break and a tab pass in the description only.
+
+     The refusal names the field and the character. More than 16 such files are refused before
+     any is read. The listing's text comes from the manifest the launcher shows (a pack's in the
+     folder the launcher takes as the pack's), cleaned and cut for the website (spacing made
+     one space); the clean zip keeps the uploader's own file.
 4. **The scan.** ClamAV (`clamscan`) scans the decompressed files with the signatures the
    updater keeps fresh. A finding refuses the upload and names the signature to its uploader.
    A scan that fails, or no signatures yet, never passes an upload: the jobs wait for

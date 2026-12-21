@@ -28,9 +28,9 @@ Add mod... and Add pack..., which a downloaded file must pass):
   with (MAGIC): a renamed .exe is refused like an .exe.
 - Every mod.toml and pack.toml, of either kind and in any folder (the launcher may read one that
   is not the kind's own), at most MAX_MANIFESTS of them: UTF-8 TOML of at most 64 KiB, with no
-  markup (a < before a letter, /, ! or ?) and no control or format character in name, version,
-  author or description (a line break only in the description). The kind's own top manifest's
-  four are kept as text (cut to their lengths), nothing else.
+  markup (MARKUP, in each field and in the launcher's summary line), no character reference and
+  no hidden character (hidden_character) in name, version, author or description. The four of
+  the manifest the launcher shows are kept as text (clean_text), nothing else.
 - A mod's media/ and mod.toml, and a pack's pack.toml, are spelt in lower case in the clean zip,
   as the launcher looks for them.
 
@@ -98,7 +98,16 @@ RESERVED = frozenset(["con", "prn", "aux", "nul", "conin$", "conout$"]
 MANIFEST_SHOWN = ("name", "version", "author", "description")
 MANIFEST_NAMES = ("mod.toml", "pack.toml")
 MAX_MANIFESTS = 16               # mod.toml and pack.toml files in one upload, in any folder
-MARKUP = re.compile(r"<[A-Za-z/!?]")   # the start of a tag, a comment or a declaration
+# The start of a tag, a comment or a declaration: a < and, after any spacing (Qt skips it, a
+# line break and wide spaces too), a letter, /, ! or ?.
+MARKUP = re.compile(r"<\s*[A-Za-z/!?]")
+# A character reference, which brings back any character once the text is read as markup.
+REFERENCE = "&#"
+# Zero-width joiners are kept between two visible characters that are not ASCII (emoji
+# sequences, Persian and Indic words), and refused elsewhere: in Latin text they only hide a
+# difference.
+JOINERS = {"\u200c": "a zero-width non-joiner", "\u200d": "a zero-width joiner"}
+HIDDEN = ("Cc", "Cf", "Cs", "Co", "Zl", "Zp")
 
 
 def reserved(part):
@@ -431,25 +440,70 @@ def texture_header(head, size):
 FIELDS = {"name": 60, "version": 20, "author": 40, "description": 1000}
 
 
+def _visible_non_ascii(c):
+    return ord(c) > 0x7F and unicodedata.category(c)[0] not in "CZ"
+
+
+def joined(text, i):
+    """Whether text[i], a zero-width joiner or non-joiner, sits between two visible non-ASCII
+    characters (where it is kept)."""
+    return 0 < i < len(text) - 1 and _visible_non_ascii(text[i - 1]) and _visible_non_ascii(text[i + 1])
+
+
 def clean_text(value, limit):
+    """The website's copy of a manifest field: format, private-use and other hidden characters
+    out (joiners kept where hidden_character lets them through), other spacing made one space,
+    empty lines out, cut to `limit`."""
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return ""
-    text = "".join(c for c in str(value) if unicodedata.category(c) not in ("Cf", "Cs", "Co"))
-    text = "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+    text = str(value)
+    text = "".join(c for i, c in enumerate(text)
+                   if (c in JOINERS and joined(text, i)) or unicodedata.category(c) not in ("Cf", "Cs", "Co"))
+    text = "".join(c if c.isprintable() or c == "\n" or c in JOINERS else " " for c in text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return "\n".join(line for line in lines if line).strip()[:limit]
 
 
 def hidden_character(value, lines):
-    """The first control or format character in `value` that clean_text would take out (bidi
-    controls, zero-width and private-use characters, control characters; a line break only
-    when `lines`), else None."""
+    """The first control, format, private-use or line-separator character in `value`, else
+    None. Joiners between two visible non-ASCII characters pass; with `lines` (a description),
+    so do a line break (\\n or \\r\\n) and a tab."""
     for i, c in enumerate(value):
-        if lines and (c == "\n" or (c == "\r" and value[i + 1:i + 2] == "\n")):
+        if lines and (c in "\n\t" or (c == "\r" and value[i + 1:i + 2] == "\n")):
             continue
-        if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co"):
+        if c in JOINERS and joined(value, i):
+            continue
+        if unicodedata.category(c) in HIDDEN:
             return c
     return None
+
+
+def described(c):
+    """A character the check refuses, in words."""
+    if c == "\t":
+        return "a tab"
+    if c in JOINERS:
+        return JOINERS[c]
+    name = unicodedata.name(c, "")
+    if name:
+        return "the character " + name.lower()
+    return "a private-use character" if unicodedata.category(c) == "Co" else "a control character"
+
+
+def summary_line(info, folder="folder"):
+    """The line the launcher shows for a mod or pack with this manifest: name (else its folder),
+    version and "by author", joined with spaces. It must stay the same as the launcher's
+    Mod.summary() (launcher/forza_launcher/mods.py) and Pack.summary() (texture_packs.py), which
+    test_hub checks when FORZA_GAME_REPO is set."""
+    def text(key):
+        value = info.get(key)
+        return str(value).strip() if isinstance(value, (str, int, float)) else ""
+    bits = [text("name") or folder]
+    if text("version"):
+        bits.append(text("version"))
+    if text("author"):
+        bits.append("by " + text("author"))
+    return " ".join(bits)
 
 
 def manifest(data, name):
@@ -469,10 +523,33 @@ def manifest(data, name):
         if MARKUP.search(value):
             refuse("%s: its %s looks like markup (a < before a letter, /, ! or ?): write it without the <"
                    % (shown, key))
+        if REFERENCE in value:
+            refuse("%s: its %s has a character reference (&#...): write the character itself, or leave it out"
+                   % (shown, key))
         c = hidden_character(value, lines=key == "description")
         if c is not None:
-            refuse("%s: its %s has an invisible or control character (U+%04X): take it out" % (shown, key, ord(c)))
+            refuse("%s: its %s has %s (U+%04X): take it out" % (shown, key, described(c), ord(c)))
+    if MARKUP.search(summary_line(info)):
+        refuse("%s: its name, version and author, as the launcher shows them on one line, look like markup "
+               "(a < before a letter, /, ! or ?): write them without the <" % shown)
     return {k: clean_text(info.get(k), n) for k, n in FIELDS.items() if clean_text(info.get(k), n)}
+
+
+def launcher_pack_root(rels):
+    """The folder (a prefix of the paths `rels`, "" or ending in "/") the launcher takes as a
+    pack's, as texture_packs.find_root finds it in the item's folder: the first that has
+    pack.toml or a texture at its top, going down while there is exactly one folder."""
+    prefix = ""
+    for _ in range(7):   # find_root looks 8 levels deep from the zip's top, which holds the item's folder
+        here = [r[len(prefix):] for r in rels if r.startswith(prefix)]
+        tops = [r for r in here if "/" not in r]
+        if "pack.toml" in tops or any(FINGERPRINT.fullmatch(t) for t in tops):
+            return prefix
+        below = {r.split("/", 1)[0] for r in here if "/" in r}
+        if len(below) != 1:
+            return prefix
+        prefix += below.pop() + "/"
+    return prefix
 
 
 # ---- The check ----
@@ -492,7 +569,7 @@ def check(path, kind, work, limits=None):
             if manifests > MAX_MANIFESTS:
                 refuse("too many mod.toml/pack.toml files (%d, at most %d)" % (manifests, MAX_MANIFESTS))
             budget = [limits.max_unpacked]
-            files, meta, textures = [], {}, 0
+            files, parsed, textures = [], {}, 0
             for name, info in sorted(found, key=lambda e: e[0]):
                 if not name.startswith(root):
                     refuse('"%s" is outside the %s\'s folder' % (_shown(name), "mod" if kind == MOD else "pack"))
@@ -513,9 +590,7 @@ def check(path, kind, work, limits=None):
                     # may read one that is not this kind's own (Add mod on a pack with media/, a
                     # pack whose textures sit in a folder). Only the kind's own feeds the listing.
                     with open(disk, "rb") as f:
-                        found_meta = manifest(f.read(MANIFEST_MAX + 1), rel)
-                    if low == own_manifest:
-                        meta = found_meta
+                        parsed[low] = manifest(f.read(MANIFEST_MAX + 1), rel)
                 elif suffix(rel) in (".txt", ".md") and size > DOC_MAX and "/" not in rel:
                     refuse('"%s" is bigger than 1 MB' % _shown(rel))
                 if kind == PACK and FINGERPRINT.fullmatch(low.rsplit("/", 1)[-1]):
@@ -531,6 +606,10 @@ def check(path, kind, work, limits=None):
                 refuse("there are no files under media/")
             if kind == PACK and not textures:
                 refuse("there are no textures in it")
+            # The listing's text: the manifest the launcher shows (a pack's in the folder the
+            # launcher's find_root ends in).
+            at = launcher_pack_root([r for r, _, _ in files]) if kind == PACK else ""
+            meta = parsed.get(at + own_manifest, {})
             return Checked(True, files=files, manifest=meta, unpacked=limits.max_unpacked - budget[0],
                            textures=textures)
     except Refused as e:
