@@ -61,7 +61,7 @@ class Base(unittest.TestCase):
                 for s in doc["sets"]}
 
     def race(self, place=1, places=8, cls=B_CLASS, finished=True, humans=1, xuid=A_XUID,
-             trusted=True, scored=True, build="0.2.0/tu4", now=WED):
+             trusted=True, scored=True, build="0.2.0/tu4", now=WED, mods=()):
         """User.WriteRaceStatsEx through lsp, as the game sends it at a race's end."""
         stats = {"finished": finished, "userFinishPosition": place, "maxPlaces": places,
                  "numHumans": humans, "numAI": places - humans, "eventId": 199}
@@ -71,7 +71,7 @@ class Base(unittest.TestCase):
             ptype = A.ForzaUserWriteRaceStatsEx_Params
             params["scoreData"] = {"base": {"carId": 1398, "carClassId": cls}, "numCarsPassed": 0}
         caller = lsp._caller.set(lsp.TRUSTED if trusted else lsp.UNVERIFIED)
-        source = scores.set_source(trusted, build)
+        source = scores.set_source(trusted, build, mods)
         try:
             with mock.patch("time.time", return_value=now):
                 return lsp.user_write_race_stats(xuid, bytes(x.encode(ptype, params)))
@@ -79,12 +79,13 @@ class Base(unittest.TestCase):
             scores.reset_source(source)
             lsp._caller.reset(caller)
 
-    def trap(self, board, speed, cls=S_CLASS, kind=scores.SPEED_TRAP, xuid=A_XUID, trusted=True):
+    def trap(self, board, speed, cls=S_CLASS, kind=scores.SPEED_TRAP, xuid=A_XUID, trusted=True,
+             mods=()):
         """A speed trap or zone pass: Scoreboard.SubmitScore as the game sends it."""
         data = {"gameScoreboardId": board, "isServerTimeTrial": False, "score": kmh(speed),
                 "carId": 1398, "carClassId": cls, "carPerformanceIndex": 0.8}
         svc = scores.services(lambda xuid: "Driver")
-        source = scores.set_source(trusted, "0.2.0/tu4")
+        source = scores.set_source(trusted, "0.2.0/tu4", mods)
         try:
             with mock.patch("time.time", return_value=WED):
                 svc[("Scoreboard", "SubmitScore")](
@@ -274,6 +275,28 @@ class TrustTest(Base):
         ob.photo(A_XUID, WED)
         self.assertEqual(self.progress()["daily"], [(0, False), (0, False), (0, False)])
         self.assertEqual(ob.STORE.data["periods"]["daily-2026-11-04"]["players"], {})
+
+    def test_a_listed_mod_does_not_count(self):
+        """A signed-in player's call signed V2 with a mod of scores.UNRANKED_MODS on (the drag
+        tires, ReImagined #924): no race, trap, zone or medal step; a mod off the list counts."""
+        self.use(daily=[PODIUM, TRAPS, ZONE], weekly=[MEDALS])
+        self.race(place=1, mods=("drag-tires",))
+        self.trap(RT29, 260, mods=("drag-tires",))
+        self.trap(105, 200, kind=scores.SPEED_ZONE, mods=("drag-tires",))
+        svc = scores.services(lambda xuid: "Driver")
+        token = scores.set_source(True, "0.2.0/tu4", ("drag-tires",))
+        try:
+            with mock.patch("time.time", return_value=WED):
+                svc[("Challenge", "ChallengeCompleted")](A_XUID, bytes(x.encode(
+                    A.ForzaChallengeChallengeCompleted_Params,
+                    {"carId": 1398, "challengeThumbprint": 0xAE6828D3})))
+        finally:
+            scores.reset_source(token)
+        self.assertEqual(self.progress(), {"daily": [(0, False), (0, False), (0, False)],
+                                           "weekly": [(0, False)]})
+        self.race(place=1, mods=("loading-tips",))
+        self.trap(RT29, 260, mods=("loading-tips",))
+        self.assertEqual(self.progress()["daily"], [(1, False), (1, False), (0, False)])
 
     def test_off(self):
         self.use(daily=[PODIUM])

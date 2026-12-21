@@ -44,6 +44,7 @@ X-UserId: 0x9a7b6b0a63bf2                               (the caller's XUID)
 X-TransactionId: <GUID as hex>                          (transactional calls only)
 X-Forza-Auth: FORZA-ED25519-V1 Server=...               (our game, below)
 X-Forza-Build: 0.2.0/tu4                                (our game, below)
+X-Forza-Mods: drag-tires                                (our game with mods on, V2 only)
 
 <parameters>
 ```
@@ -68,7 +69,27 @@ minutes), its race stats marked `verified: false`, and never the player's word w
 (`caller_trusted()`; its scores are kept unranked, off the boards). Our game also names its build,
 `X-Forza-Build: <id>/tu<0|4>` (the launcher's version, or `git-<commit>` for a source build; CMake's
 `FORZA_BUILD_ID`), which the server keeps with each leaderboard row so the rows of a bad build can
-be found (FH1 #517). Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
+be found (FH1 #517). With gameplay mods on (the game's `live_mods`, set by ReImagined's launcher:
+`drag-tires` for its drag tire mod, ReImagined #924), and only to a server whose WELCOME has flag
+`0x10`, the game signs `FORZA-ED25519-V2` instead: the same string with one more line, the value
+of `X-Forza-Mods: <names, sorted, comma separated>`, which it sends too. This server takes both,
+and keeps the results of a V2 call that names a mod of `scores.UNRANKED_MODS` off the ranked
+boards (unranked, reason `mod: <name>`; a value longer than 128 characters counts as the mod
+`<unreadable>`). Such a call tells no rival, adds no 1000 Club medal and moves no daily or weekly
+challenge. It still counts as a result of the player's own (`firstScore`: the website link and
+its likes), since the call is signed by the player's key. It goes through the start check like
+any lap (it uses up the race time and counts in `/status`; `--score-tokens log` writes a line for
+it). With `--score-tokens enforce`, a modded result faster than its start is kept for review as
+`start: ...`, not as a `mod: ` row, and is not the player's own. A player has one unranked row per board, so a `mod: ` row
+gives way: a result put up for review (a refused ghost, the start check, an operator's unrank)
+replaces it, better or not, and a modded result never replaces one of those. A better modded
+result does replace an `unverified` row (one from before the player signed in here), and while
+the mod is on that row counts as the player's best, so the game does not send every faster
+modded lap again. An `unverified` row needs no signature, so anyone can send one with the
+player's XUID: a forged fast one holds back that player's modded laps (not their ranked ones),
+as it did before; an operator can delete it (`/admin/scores/delete`). `/admin/scores/rank` leaves every row driven
+with such a mod unranked, a `start: ...` one too, and says how many it skipped (`skipped`, `note`). An `X-Forza-Mods` without a V2 signature is ignored.
+Any other server gets V1, byte for byte. Addresses can't do this job: behind a tunnel ([`configuration.md`](configuration.md#behind-a-tunnel-playitgg))
 every HTTP connection and UDP datagram arrive from the tunnel agent's address, and a
 connection's TCP port says nothing about the player's UDP one.
 
