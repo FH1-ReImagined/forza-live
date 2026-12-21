@@ -55,6 +55,8 @@ The accounts service's side (the routes, the admin, the settings) is in
      more than 4 GB unpacked in all, 1 GB in one file, or 20,000 entries.
    - **Names** the game cannot use (plain printable ASCII without `:*?"<>|`, at most 255
      bytes), and names that differ only in case. A name that is both a file and a folder.
+     Windows' device names (`CON`, `NUL`, `AUX`, `PRN`, `COM0`-`COM9`, `LPT0`-`LPT9`, with any
+     extension), which the launcher could not add on Windows.
    - **Anything outside the allow-list:**
      - a mod: `mod.toml`, `.txt` and `.md` files beside `media/`, and under `media/` only the
        game's own file types (`GAME_TYPES`, taken from the game's archives; not `.sh`, `.lua`,
@@ -67,7 +69,9 @@ The accounts service's side (the routes, the admin, the settings) is in
    - **What the launcher would not add:** the layout (the files at the zip's top or in its one
      folder); textures checked the way the game reads them (DDS and PNG headers, formats,
      16384 px at most, length); `.dds`/`.png` files under a mod's `media/` that are not images;
-     `mod.toml` and `pack.toml` that are not UTF-8 TOML of 64 KB at most.
+     `mod.toml` and `pack.toml` that are not UTF-8 TOML of 64 KB at most, or that have a `<` or
+     a `>` in the name, version, author or description the launcher shows (a pack's
+     `pack.toml` in any of its folders, which the launcher may read too).
 4. **The scan.** ClamAV (`clamscan`) scans the decompressed files with the signatures the
    updater keeps fresh. A finding refuses the upload and names the signature to its uploader.
    A scan that fails, or no signatures yet, never passes an upload: the jobs wait for
@@ -76,8 +80,10 @@ The accounts service's side (the routes, the admin, the settings) is in
    third time, so no upload can stop the queue. The zip's own list of files is measured before
    it is read (at most 20,000 entries, and their names), so it cannot exhaust the memory.
 5. **The clean zip.** Only the checked files, in one folder named after the item (letters,
-   digits, `-` and `_`; the launcher uses it as the mod's or pack's folder name). Fixed times,
-   no comments, no extra fields, plain permissions. The worker writes `checked/<id>.zip`, then
+   digits, `-` and `_`, never a Windows device name; the launcher uses it as the mod's or
+   pack's folder name). A mod's `media/` and `mod.toml`, and a pack's `pack.toml`, spelt in
+   lower case, as the launcher looks for them on Linux. Fixed times, no comments, no extra
+   fields, plain permissions. The worker writes `checked/<id>.zip`, then
    the result `checked/<id>.json` last.
 6. **The review.** The accounts service reads the result. A refused upload shows its reason on
    the uploader's account page, and its files are deleted. So does a clean zip that is already

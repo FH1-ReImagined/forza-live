@@ -15,7 +15,8 @@ Add mod... and Add pack..., which a downloaded file must pass):
   compressed size (zip bombs). The sizes the zip states are not believed: every byte is counted
   as it is decompressed, and the zip is refused at the first byte over a limit.
 - Names: relative, "/"-separated, printable ASCII without :*?"<>| or "\\", no "." or ".."
-  part, no empty part, at most 255 bytes, unique without regard to case.
+  part, no empty part, no part named like a Windows device (CON, NUL, COM1.txt...), at most 255
+  bytes, unique without regard to case.
 - The layout the launcher finds: the files at the zip's top or in its one folder.
 - An allow-list of what may be in it, by kind:
   - mod: mod.toml (optional), read-me and licence files (.txt, .md) beside it, and media/ with
@@ -25,8 +26,11 @@ Add mod... and Add pack..., which a downloaded file must pass):
     reads them (texture_header), pack.toml (optional) and .txt, .md and .toml files.
 - No nested archive, executable or script, by name (REFUSED_TYPES) and by what the file starts
   with (MAGIC): a renamed .exe is refused like an .exe.
-- mod.toml and pack.toml: UTF-8 TOML of at most 64 KiB; name, version, author and description
-  are kept as text (cut to their lengths), nothing else.
+- mod.toml and pack.toml (a pack's in any of its folders, which the launcher may read too):
+  UTF-8 TOML of at most 64 KiB, with no < or > in name, version, author or description; those
+  four are kept as text (cut to their lengths), nothing else.
+- A mod's media/ and mod.toml, and a pack's pack.toml, are spelt in lower case in the clean zip,
+  as the launcher looks for them.
 
 The worker then scans the files with ClamAV and writes a new zip of only these files (repack):
 fixed times, no comments, no extra fields, no permissions, in one folder named for the item.
@@ -84,6 +88,17 @@ MAGIC = (
     (b"<?php", "a script"),
 )
 BAD_CHARS = set(':*?"<>|\\')
+# Windows' device names: a file or folder named one of these (with any extension, "nul.dds")
+# cannot be made on Windows, or opens the device instead, so the launcher could not add it there.
+RESERVED = frozenset(["con", "prn", "aux", "nul", "conin$", "conout$"]
+                     + ["com%d" % i for i in range(10)] + ["lpt%d" % i for i in range(10)])
+# What the launcher reads in a manifest; a < in it could be shown as formatted text there.
+MANIFEST_SHOWN = ("name", "version", "author", "description")
+
+
+def reserved(part):
+    """Whether a file or folder name is one of Windows' device names."""
+    return part.split(".", 1)[0].rstrip(" ").lower() in RESERVED
 
 
 @dataclass
@@ -134,6 +149,8 @@ def check_name(name):
         refuse('"%s" leaves its folder or has an empty part' % _shown(name))
     if any(p != p.strip() or p.endswith(".") for p in parts):
         refuse('"%s" has a part that ends in a space or a dot' % _shown(name))
+    if any(reserved(p) for p in parts):
+        refuse('"%s" has a part with a name Windows keeps for itself (CON, NUL, AUX, COM1...)' % _shown(name))
     return trimmed
 
 
@@ -316,6 +333,20 @@ def allowed(rel, kind):
             'files only' % _shown(rel))
 
 
+def launcher_spelling(rel, kind):
+    """`rel` with the names the launcher looks for spelt as it looks for them (on Linux it finds
+    only "media/", "mod.toml" and "pack.toml" in lower case): a mod's Media/ and MOD.TOML, and a
+    pack's Pack.toml, written in lower case in the clean zip."""
+    low = rel.lower()
+    if kind == MOD:
+        if low.startswith("media/"):
+            return "media/" + rel[len("media/"):]
+        return low if low == "mod.toml" else rel
+    if low.rsplit("/", 1)[-1] == "pack.toml":
+        return rel[:-len("pack.toml")] + "pack.toml"
+    return rel
+
+
 # ---- The game's texture reader (the launcher's texture_packs.read_texture_header) ----
 
 _DDS_FOURCC = {b"DXT1": "BC1", b"DXT2": "BC2", b"DXT3": "BC2", b"DXT4": "BC3", b"DXT5": "BC3",
@@ -411,6 +442,10 @@ def manifest(data, name):
         info = tomllib.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         refuse("%s could not be read (%s)" % (name, _shown(str(e))))
+    for key in MANIFEST_SHOWN:
+        value = info.get(key)
+        if isinstance(value, str) and ("<" in value or ">" in value):
+            refuse("%s: its %s has a < or a >, which are not allowed there" % (name, key))
     return {k: clean_text(info.get(k), n) for k, n in FIELDS.items() if clean_text(info.get(k), n)}
 
 
@@ -426,6 +461,7 @@ def check(path, kind, work, limits=None):
         z, found = entries(path, limits)
         with z:
             root = root_of([n for n, _ in found], kind)
+            own_manifest = "mod.toml" if kind == MOD else "pack.toml"
             budget = [limits.max_unpacked]
             files, meta, textures = [], {}, 0
             for name, info in sorted(found, key=lambda e: e[0]):
@@ -435,6 +471,7 @@ def check(path, kind, work, limits=None):
                 why = allowed(rel, kind)
                 if why:
                     refuse(why)
+                rel = launcher_spelling(rel, kind)
                 disk = os.path.join(work, str(len(files)))
                 with open(disk, "xb") as out:
                     head, size = read_entry(z, info, limits, budget, out)
@@ -442,9 +479,13 @@ def check(path, kind, work, limits=None):
                 if what:
                     refuse('"%s" is %s, which is not allowed' % (_shown(rel), what))
                 low = rel.lower()
-                if low in ("mod.toml", "pack.toml"):
+                if low == own_manifest:
                     with open(disk, "rb") as f:
                         meta = manifest(f.read(MANIFEST_MAX + 1), rel)
+                elif kind == PACK and low.rsplit("/", 1)[-1] == "pack.toml":
+                    # The launcher reads a pack.toml in a folder too, when the pack's textures sit there.
+                    with open(disk, "rb") as f:
+                        manifest(f.read(MANIFEST_MAX + 1), rel)
                 elif suffix(rel) in (".txt", ".md") and size > DOC_MAX and "/" not in rel:
                     refuse('"%s" is bigger than 1 MB' % _shown(rel))
                 if kind == PACK and FINGERPRINT.fullmatch(low.rsplit("/", 1)[-1]):
@@ -491,7 +532,8 @@ def repack(checked, folder, out):
 
 def folder_name(title, fallback):
     """The download's folder (and file) name: the launcher takes it as the mod's or pack's
-    folder. Letters, digits, - and _ only, at most 40, never starting with a dot."""
+    folder. Letters, digits, - and _ only, at most 40, never starting with a dot, never one of
+    Windows' device names."""
     text = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode()
     text = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:40].strip("-")
-    return text or fallback
+    return text if text and not reserved(text) else fallback

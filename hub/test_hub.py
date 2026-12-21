@@ -6,10 +6,12 @@ writes are also added with the launcher's own Add mod and Add pack code.
 Refused: zip slip (.., absolute and drive paths, backslashes), links, special files, encryption,
 other compressions, zip bombs (the ratio, the whole, one file, the entry count, sizes the zip
 lies about), nested archives, programs and scripts by name and by what they start with, names
-the game cannot use, names that differ only in case, a file that is also a folder, files outside
-the allow-list, textures the game would not load, broken manifests, anything that is not a zip.
+the game cannot use, Windows' device names, names that differ only in case, a file that is also
+a folder, files outside the allow-list, textures the game would not load, broken manifests and
+manifests with < or > in what the launcher shows, anything that is not a zip.
 Passed: mods and packs at the zip's top or in its one folder, and the clean zip: only the checked
-files, in one folder, fixed times, no comment, no extra fields, plain permissions.
+files, in one folder, fixed times, no comment, no extra fields, plain permissions, media/,
+mod.toml and pack.toml in lower case.
 
   python3 -m unittest discover -s hub -p 'test_*.py' -v
 """
@@ -133,6 +135,22 @@ class Passes(Base):
         self.assertEqual(hub_check.folder_name(".hidden", "ID"), "hidden")
         self.assertEqual(hub_check.folder_name("Café | *", "ID"), "Cafe")
         self.assertEqual(hub_check.folder_name("x" * 80, "ID"), "x" * 40)
+        for title in ("CON", "nul", "Com1", "lpt0", "aux!"):
+            self.assertEqual(hub_check.folder_name(title, "ID"), "ID", title)
+        self.assertEqual(hub_check.folder_name("Console", "ID"), "Console")
+
+    def test_the_launcher_spelling_in_the_clean_zip(self):
+        upper = {"MOD.TOML" if k == "mod.toml" else k.replace("media/", "Media/"): v for k, v in MOD.items()}
+        r = self.check(make_zip({"x/" + k: v for k, v in upper.items()}))
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(sorted(rel for rel, _, _ in r.files), sorted(MOD))
+        self.assertEqual(r.manifest["name"], "Better title")
+        r = self.check(make_zip({"Pack.TOML": PACK["pack.toml"], "roads/Pack.toml": b'name = "x"\n',
+                                 "roads/0123456789abcdef.dds": PACK["roads/0123456789abcdef.dds"]}), "pack")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(sorted(rel for rel, _, _ in r.files),
+                         ["pack.toml", "roads/0123456789abcdef.dds", "roads/pack.toml"])
+        self.assertEqual(r.manifest, {"name": "HD roads"})
 
     def test_manifest_text_is_cleaned(self):
         r = self.check(make_zip(dict(MOD, **{"mod.toml": 'name = "A\\u202eB\\u0007C"\nversion = 2\nauthor = true\n'.encode()})))
@@ -152,6 +170,16 @@ class ZipSlipAndNames(Base):
         for name in ("media/caf\u00e9.str", "media/a\x01.str", "media/a|b.str", "media/a:b.str", "media/" + "a" * 260 + ".str"):
             with self.subTest(name=name):
                 self.assertFalse(self.check(make_zip(dict(MOD, **{name: b"x"}))).ok)
+
+    def test_windows_device_names(self):
+        for name in ("media/con.str", "media/NUL.dds", "media/aux/a.str", "media/Com1.bin", "media/lpt9.xml",
+                     "media/conin$.str", "media/nul.tar.str", "README/prn.txt", "media/con .str"):
+            with self.subTest(name=name):
+                self.refused(make_zip(dict(MOD, **{name: b"x"})), "Windows keeps for itself")
+        self.refused(make_zip({"Aux/" + k: v for k, v in PACK.items()}), "Windows keeps for itself", "pack")
+        for name in ("media/console.str", "media/null.str", "media/com10.bin", "media/a.con.str", "media/lpt.xml"):
+            with self.subTest(name=name):
+                self.assertTrue(self.check(make_zip(dict(MOD, **{name: b"x"}))).ok, name)
 
     def test_names_that_differ_only_in_case_and_file_folder_clashes(self):
         self.refused(make_zip(dict(MOD, **{"media/DB/gamedb.SLT": b"x"})), "differ only in case")
@@ -215,6 +243,22 @@ class AllowList(Base):
         self.refused(make_zip(dict(MOD, **{"mod.toml": b"\xff\xfe"})), "mod.toml could not be read")
         self.refused(make_zip(dict(MOD, **{"mod.toml": b"# " + b"x" * (70 << 10)})), "bigger than 64 KB")
         self.refused(make_zip(dict(MOD, **{"README.md": os.urandom(600_000).hex().encode()})), "bigger than 1 MB")
+        for key in ("name", "version", "author", "description"):
+            with self.subTest(key=key):
+                self.refused(make_zip(dict(MOD, **{"mod.toml": ('%s = "<b>big</b>"\n' % key).encode()})),
+                             "its %s has a < or a >" % key)
+        self.refused(make_zip(dict(PACK, **{"pack.toml": b'name = "a > b"\n'})), "its name has a <", "pack")
+        # A pack.toml in a folder is checked too: the launcher reads it when the textures sit there.
+        self.refused(make_zip({"a/sub/pack.toml": b'name = "<img src=x>"\n',
+                               "a/sub/0123456789abcdef.dds": dds()}), "its name has a <", "pack")
+        self.refused(make_zip({"a/sub/pack.toml": b"name = ", "a/sub/0123456789abcdef.dds": dds()}),
+                     "could not be read", "pack")
+        # Other keys, which the launcher does not show, may hold anything.
+        self.assertTrue(self.check(make_zip(dict(MOD, **{"mod.toml": b'name = "a"\nnotes = "<i>x</i>"\n'}))).ok)
+        # A pack's mod.toml is only a text file, not its manifest.
+        r = self.check(make_zip({"mod.toml": b'name = "not this"\n', "0123456789abcdef.dds": dds()}), "pack")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(r.manifest, {})
 
 
 class Bombs(Base):
@@ -408,6 +452,12 @@ class Worker(Base):
         self.assertEqual((mod.folder, mod.name, mod.files, mod.problem), ("Better-title", "Better title", 3, ""))
         pack = texture_packs.install(self.root / "checked" / "KKKKKKKKKKKK.zip", self.root / "textures")
         self.assertEqual((pack.folder, pack.files, pack.problem), ("HD-roads", 2, ""))
+        # A mod zipped with Media/ and MOD.TOML is added on any system (Linux finds only lower case).
+        upper = {"MOD.TOML" if k == "mod.toml" else k.replace("media/", "Media/"): v for k, v in MOD.items()}
+        self.job("OOOOOOOOOOOO", make_zip(upper), title="Upper case")
+        self.run_once()
+        mod = mods.install(self.root / "checked" / "OOOOOOOOOOOO.zip", self.root / "mods2")
+        self.assertEqual((mod.folder, mod.name, mod.files, mod.problem), ("Better-title", "Better title", 3, ""))
 
 
 if __name__ == "__main__":
