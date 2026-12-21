@@ -26,8 +26,10 @@ Add mod... and Add pack..., which a downloaded file must pass):
     reads them (texture_header), pack.toml (optional) and .txt, .md and .toml files.
 - No nested archive, executable or script, by name (REFUSED_TYPES) and by what the file starts
   with (MAGIC): a renamed .exe is refused like an .exe.
-- mod.toml and pack.toml (a pack's in any of its folders, which the launcher may read too):
-  UTF-8 TOML of at most 64 KiB, with no < or > in name, version, author or description; those
+- Every mod.toml and pack.toml, of either kind and in any folder (the launcher may read one that
+  is not the kind's own), at most MAX_MANIFESTS of them: UTF-8 TOML of at most 64 KiB, with no
+  markup (a < before a letter, /, ! or ?) and no control or format character in name, version,
+  author or description (a line break only in the description). The kind's own top manifest's
   four are kept as text (cut to their lengths), nothing else.
 - A mod's media/ and mod.toml, and a pack's pack.toml, are spelt in lower case in the clean zip,
   as the launcher looks for them.
@@ -92,8 +94,11 @@ BAD_CHARS = set(':*?"<>|\\')
 # cannot be made on Windows, or opens the device instead, so the launcher could not add it there.
 RESERVED = frozenset(["con", "prn", "aux", "nul", "conin$", "conout$"]
                      + ["com%d" % i for i in range(10)] + ["lpt%d" % i for i in range(10)])
-# What the launcher reads in a manifest; a < in it could be shown as formatted text there.
+# The four fields of a manifest the launcher shows.
 MANIFEST_SHOWN = ("name", "version", "author", "description")
+MANIFEST_NAMES = ("mod.toml", "pack.toml")
+MAX_MANIFESTS = 16               # mod.toml and pack.toml files in one upload, in any folder
+MARKUP = re.compile(r"<[A-Za-z/!?]")   # the start of a tag, a comment or a declaration
 
 
 def reserved(part):
@@ -435,17 +440,38 @@ def clean_text(value, limit):
     return "\n".join(line for line in lines if line).strip()[:limit]
 
 
+def hidden_character(value, lines):
+    """The first control or format character in `value` that clean_text would take out (bidi
+    controls, zero-width and private-use characters, control characters; a line break only
+    when `lines`), else None."""
+    for i, c in enumerate(value):
+        if lines and (c == "\n" or (c == "\r" and value[i + 1:i + 2] == "\n")):
+            continue
+        if unicodedata.category(c) in ("Cc", "Cf", "Cs", "Co"):
+            return c
+    return None
+
+
 def manifest(data, name):
+    """The kept text of a mod.toml or pack.toml (`name`: its path in the zip), or Refused when
+    the launcher could not read it, or would show markup or hidden characters from it."""
+    shown = _shown(name)
     if len(data) > MANIFEST_MAX:
-        refuse("%s is bigger than 64 KB" % name)
+        refuse("%s is bigger than 64 KB" % shown)
     try:
         info = tomllib.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        refuse("%s could not be read (%s)" % (name, _shown(str(e))))
+        refuse("%s could not be read (%s)" % (shown, _shown(str(e))))
     for key in MANIFEST_SHOWN:
         value = info.get(key)
-        if isinstance(value, str) and ("<" in value or ">" in value):
-            refuse("%s: its %s has a < or a >, which are not allowed there" % (name, key))
+        if not isinstance(value, str):
+            continue
+        if MARKUP.search(value):
+            refuse("%s: its %s looks like markup (a < before a letter, /, ! or ?): write it without the <"
+                   % (shown, key))
+        c = hidden_character(value, lines=key == "description")
+        if c is not None:
+            refuse("%s: its %s has an invisible or control character (U+%04X): take it out" % (shown, key, ord(c)))
     return {k: clean_text(info.get(k), n) for k, n in FIELDS.items() if clean_text(info.get(k), n)}
 
 
@@ -462,6 +488,9 @@ def check(path, kind, work, limits=None):
         with z:
             root = root_of([n for n, _ in found], kind)
             own_manifest = "mod.toml" if kind == MOD else "pack.toml"
+            manifests = sum(1 for n, _ in found if n.rsplit("/", 1)[-1].lower() in MANIFEST_NAMES)
+            if manifests > MAX_MANIFESTS:
+                refuse("too many mod.toml/pack.toml files (%d, at most %d)" % (manifests, MAX_MANIFESTS))
             budget = [limits.max_unpacked]
             files, meta, textures = [], {}, 0
             for name, info in sorted(found, key=lambda e: e[0]):
@@ -479,13 +508,14 @@ def check(path, kind, work, limits=None):
                 if what:
                     refuse('"%s" is %s, which is not allowed' % (_shown(rel), what))
                 low = rel.lower()
-                if low == own_manifest:
+                if low.rsplit("/", 1)[-1] in MANIFEST_NAMES:
+                    # Every mod.toml and pack.toml, of either kind and in any folder: the launcher
+                    # may read one that is not this kind's own (Add mod on a pack with media/, a
+                    # pack whose textures sit in a folder). Only the kind's own feeds the listing.
                     with open(disk, "rb") as f:
-                        meta = manifest(f.read(MANIFEST_MAX + 1), rel)
-                elif kind == PACK and low.rsplit("/", 1)[-1] == "pack.toml":
-                    # The launcher reads a pack.toml in a folder too, when the pack's textures sit there.
-                    with open(disk, "rb") as f:
-                        manifest(f.read(MANIFEST_MAX + 1), rel)
+                        found_meta = manifest(f.read(MANIFEST_MAX + 1), rel)
+                    if low == own_manifest:
+                        meta = found_meta
                 elif suffix(rel) in (".txt", ".md") and size > DOC_MAX and "/" not in rel:
                     refuse('"%s" is bigger than 1 MB' % _shown(rel))
                 if kind == PACK and FINGERPRINT.fullmatch(low.rsplit("/", 1)[-1]):

@@ -7,8 +7,9 @@ Refused: zip slip (.., absolute and drive paths, backslashes), links, special fi
 other compressions, zip bombs (the ratio, the whole, one file, the entry count, sizes the zip
 lies about), nested archives, programs and scripts by name and by what they start with, names
 the game cannot use, Windows' device names, names that differ only in case, a file that is also
-a folder, files outside the allow-list, textures the game would not load, broken manifests and
-manifests with < or > in what the launcher shows, anything that is not a zip.
+a folder, files outside the allow-list, textures the game would not load, broken manifests,
+manifests with markup or hidden characters in what the launcher shows (of either kind, in any
+folder), too many manifests, anything that is not a zip.
 Passed: mods and packs at the zip's top or in its one folder, and the clean zip: only the checked
 files, in one folder, fixed times, no comment, no extra fields, plain permissions, media/,
 mod.toml and pack.toml in lower case.
@@ -26,6 +27,7 @@ import sys
 import tempfile
 import unittest
 import zipfile
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -153,9 +155,13 @@ class Passes(Base):
         self.assertEqual(r.manifest, {"name": "HD roads"})
 
     def test_manifest_text_is_cleaned(self):
-        r = self.check(make_zip(dict(MOD, **{"mod.toml": 'name = "A\\u202eB\\u0007C"\nversion = 2\nauthor = true\n'.encode()})))
+        # The website's copy: spaces collapsed, cut to its length, numbers as text, the rest left out.
+        toml = ('name = "A   B\u00a0C %s"\nversion = 2\nauthor = true\n'
+                'description = "line  one\\n\\nline two"\n' % ("x" * 100)).encode()
+        r = self.check(make_zip(dict(MOD, **{"mod.toml": toml})))
         self.assertTrue(r.ok, r.reason)
-        self.assertEqual(r.manifest, {"name": "AB C", "version": "2"})
+        self.assertEqual(r.manifest, {"name": ("A B C " + "x" * 100)[:60], "version": "2",
+                                      "description": "line one\nline two"})
 
 
 class ZipSlipAndNames(Base):
@@ -246,19 +252,61 @@ class AllowList(Base):
         for key in ("name", "version", "author", "description"):
             with self.subTest(key=key):
                 self.refused(make_zip(dict(MOD, **{"mod.toml": ('%s = "<b>big</b>"\n' % key).encode()})),
-                             "its %s has a < or a >" % key)
-        self.refused(make_zip(dict(PACK, **{"pack.toml": b'name = "a > b"\n'})), "its name has a <", "pack")
+                             "its %s looks like markup" % key)
         # A pack.toml in a folder is checked too: the launcher reads it when the textures sit there.
-        self.refused(make_zip({"a/sub/pack.toml": b'name = "<img src=x>"\n',
-                               "a/sub/0123456789abcdef.dds": dds()}), "its name has a <", "pack")
+        self.refused(make_zip({"a/sub/pack.toml": b'name = "<b>x</b>"\n',
+                               "a/sub/0123456789abcdef.dds": dds()}), "sub/pack.toml: its name looks like markup",
+                     "pack")
         self.refused(make_zip({"a/sub/pack.toml": b"name = ", "a/sub/0123456789abcdef.dds": dds()}),
                      "could not be read", "pack")
+        # And the other kind's: Add mod reads a pack's mod.toml when the pack has a media folder.
+        self.refused(make_zip({"mod.toml": b'name = "<b>x</b>"\n', "media/0123456789abcdef.dds": dds()}),
+                     "mod.toml: its name looks like markup", "pack")
+        self.refused(make_zip({"mod.toml": b"name = ", "0123456789abcdef.dds": dds()}), "mod.toml could not be read",
+                     "pack")
         # Other keys, which the launcher does not show, may hold anything.
         self.assertTrue(self.check(make_zip(dict(MOD, **{"mod.toml": b'name = "a"\nnotes = "<i>x</i>"\n'}))).ok)
         # A pack's mod.toml is only a text file, not its manifest.
         r = self.check(make_zip({"mod.toml": b'name = "not this"\n', "0123456789abcdef.dds": dds()}), "pack")
         self.assertTrue(r.ok, r.reason)
         self.assertEqual(r.manifest, {})
+
+    def test_markup_in_the_shown_fields(self):
+        def toml(value):
+            return ("name = %s\n" % json.dumps(value)).encode()
+        for value in ("thanks <3", "a < b", "x>y", "speed > 200 km/h", "<", "1 <= 2", "&lt;b&gt;", "<-- here"):
+            with self.subTest(value=value):
+                r = self.check(make_zip(dict(MOD, **{"mod.toml": toml(value)})))
+                self.assertTrue(r.ok, r.reason)
+        for value in ("<b>", "</b>", "<!--", "<?xml", "<B", "a <img src=x> b", "big<span>"):
+            with self.subTest(value=value):
+                r = self.refused(make_zip(dict(MOD, **{"mod.toml": toml(value)})), "its name looks like markup")
+                self.assertIn("write it without the <", r.reason)
+
+    def test_hidden_characters_in_the_shown_fields(self):
+        def toml(key, value):
+            return (("" if key == "name" else 'name = "x"\n') + "%s = %s\n" % (key, json.dumps(value))).encode()
+        for key, value in (("name", "A\u202eB"), ("name", "A\u0007C"), ("author", "Sam\u200b"),
+                           ("version", "1\ufeff"), ("name", "a\ue000"), ("name", "two\nlines"),
+                           ("name", "a\tb"), ("description", "a\tb"), ("description", "a\u2066b"),
+                           ("description", "a\rb")):
+            with self.subTest(key=key, value=value):
+                self.refused(make_zip(dict(MOD, **{"mod.toml": toml(key, value)})),
+                             "its %s has an invisible or control character" % key)
+        for value in ("one\ntwo", "one\r\ntwo", "caf\u00e9 \u65e5\u672c"):
+            with self.subTest(value=value):
+                r = self.check(make_zip(dict(MOD, **{"mod.toml": toml("description", value)})))
+                self.assertTrue(r.ok, r.reason)
+        # Text the launcher does not show may hold anything.
+        self.assertTrue(self.check(make_zip(dict(MOD, **{"mod.toml": toml("notes", "a\u202eb\u0007")}))).ok)
+
+    def test_how_many_manifests(self):
+        def pack(n):  # PACK's own pack.toml and n - 1 more in folders
+            return make_zip(dict(PACK, **{"more%d/pack.toml" % i: b'name = "x"\n' for i in range(n - 1)}))
+        self.assertTrue(self.check(pack(16), "pack").ok)
+        with mock.patch.object(hub_check, "manifest", side_effect=AssertionError("parsed")) as parse:
+            self.refused(pack(17), "too many mod.toml/pack.toml files (17, at most 16)", "pack")
+        parse.assert_not_called()
 
 
 class Bombs(Base):

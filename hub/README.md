@@ -55,8 +55,8 @@ The accounts service's side (the routes, the admin, the settings) is in
      more than 4 GB unpacked in all, 1 GB in one file, or 20,000 entries.
    - **Names** the game cannot use (plain printable ASCII without `:*?"<>|`, at most 255
      bytes), and names that differ only in case. A name that is both a file and a folder.
-     Windows' device names (`CON`, `NUL`, `AUX`, `PRN`, `COM0`-`COM9`, `LPT0`-`LPT9`, with any
-     extension), which the launcher could not add on Windows.
+     Windows' device names (`CON`, `NUL`, `AUX`, `PRN`, `CONIN$`, `CONOUT$`, `COM0`-`COM9`,
+     `LPT0`-`LPT9`, with any extension), which the launcher could not add on Windows.
    - **Anything outside the allow-list:**
      - a mod: `mod.toml`, `.txt` and `.md` files beside `media/`, and under `media/` only the
        game's own file types (`GAME_TYPES`, taken from the game's archives; not `.sh`, `.lua`,
@@ -69,9 +69,14 @@ The accounts service's side (the routes, the admin, the settings) is in
    - **What the launcher would not add:** the layout (the files at the zip's top or in its one
      folder); textures checked the way the game reads them (DDS and PNG headers, formats,
      16384 px at most, length); `.dds`/`.png` files under a mod's `media/` that are not images;
-     `mod.toml` and `pack.toml` that are not UTF-8 TOML of 64 KB at most, or that have a `<` or
-     a `>` in the name, version, author or description the launcher shows (a pack's
-     `pack.toml` in any of its folders, which the launcher may read too).
+     a `mod.toml` or `pack.toml` (every one, of either kind, in any folder: the launcher may
+     read one that is not the kind's own) that is not UTF-8 TOML of 64 KB at most, or whose
+     name, version, author or description (what the launcher shows) has markup (a `<` before a
+     letter, `/`, `!` or `?`; `<3` and `a > b` pass) or a control or invisible character (bidi
+     controls, zero-width and private-use characters; a line break only in the description).
+     More than 16 such files are refused before any is read. Only the kind's own top manifest
+     gives the listing its text, cleaned and cut for the website; the clean zip keeps the
+     uploader's own file.
 4. **The scan.** ClamAV (`clamscan`) scans the decompressed files with the signatures the
    updater keeps fresh. A finding refuses the upload and names the signature to its uploader.
    A scan that fails, or no signatures yet, never passes an upload: the jobs wait for
