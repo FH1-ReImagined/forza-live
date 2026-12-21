@@ -8,7 +8,8 @@
 #   - with the caller's own address trusted as the proxy (as a deployment trusts its proxy):
 #     the last address in X-Forwarded-For, the one a proxy writes (a fifth connection of one
 #     visitor is refused, another visitor is served, and addresses before the last one change
-#     nothing, also when the trusted networks hold the visitors' addresses);
+#     nothing, also when the trusted networks hold the visitors' addresses, and on several lines
+#     of the header the last line counts);
 #   - the ceiling for the whole host (lowered to 6 in a copy of the config, and 200 in the real
 #     one, as nginx -T shows it);
 #   - FORZA_HUB_DOWNLOADS_PROXY values that are not an address or a network (a prefix of 0, an
@@ -52,14 +53,15 @@ client() {  # client <plan>: the requests of a plan (below) against the running 
     python3 -I - "$PORT" "$SHA" "$1" <<'PY'
 import socket, sys, time
 port, sha, plan = int(sys.argv[1]), sys.argv[2], sys.argv[3]
-request = "%%s /%s/Big-pack.zip HTTP/1.1\r\nHost: downloads.test\r\nX-Forwarded-For: %%s\r\nConnection: close\r\n\r\n" % sha
+request = "%%s /%s/Big-pack.zip HTTP/1.1\r\nHost: downloads.test\r\n%%sConnection: close\r\n\r\n" % sha
 
 def connect(forwarded, method="GET"):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4096)
     s.settimeout(10)
     s.connect(("127.0.0.1", port))
-    s.sendall((request % (method, forwarded)).encode())
+    lines = "".join("X-Forwarded-For: %s\r\n" % part for part in forwarded.split("|"))  # | : another line
+    s.sendall((request % (method, lines)).encode())
     return s
 
 def status(forwarded):  # HEAD: answered at once, so it holds no connection afterwards
@@ -103,6 +105,11 @@ else:
         want["the same visitor, after other addresses"] = 503
         got["another visitor, after the first one's address"] = status(A + ", " + B)
         want["another visitor, after the first one's address"] = 200
+        # The same with the addresses on two lines of the header: the last line counts.
+        got["the same visitor, on a second line"] = status("198.51.100.7|" + A)
+        want["the same visitor, on a second line"] = 503
+        got["another visitor, on a second line"] = status(A + "|" + B)
+        want["another visitor, on a second line"] = 200
 for s in held:
     s.close()
 for what in want:
@@ -138,6 +145,10 @@ echo "-- the caller trusted as the proxy: the last address in X-Forwarded-For"
 start -e "FORZA_HUB_DOWNLOADS_PROXY=$CALLER"
 client proxy
 stop
+echo "-- the header's name given in lower case: read as X-Forwarded-For, every line of it"
+start -e "FORZA_HUB_DOWNLOADS_PROXY=$CALLER" -e FORZA_HUB_DOWNLOADS_REAL_IP_HEADER=x-forwarded-for
+client proxy
+stop
 echo "-- the caller and the visitors' network trusted: still only the last address counts"
 start -e "FORZA_HUB_DOWNLOADS_PROXY=$CALLER 203.0.113.0/24"
 client proxy
@@ -154,6 +165,10 @@ for line in "limit_conn per_ip 4;" "limit_conn whole_host 200;" "real_ip_recursi
     grep -qF "$line" "$WORK/effective.conf" || { cat "$WORK/effective.conf"; echo "not in the effective config: $line" >&2; exit 1; }
 done
 echo "  limit_conn per_ip 4, limit_conn whole_host 200, real_ip_recursive off"
+"$ENGINE" run "${OPTS[@]}" -e "FORZA_HUB_DOWNLOADS_PROXY=$CALLER" -e FORZA_HUB_DOWNLOADS_REAL_IP_HEADER=x-forwarded-FOR \
+    "$IMAGE" nginx -T 2>&1 | grep -qF "real_ip_header X-Forwarded-For;" \
+    || { echo "x-forwarded-FOR is not written as X-Forwarded-For" >&2; exit 1; }
+echo "  x-forwarded-FOR is written as X-Forwarded-For"
 
 echo "-- values of FORZA_HUB_DOWNLOADS_PROXY"
 "$ENGINE" run --rm --read-only --network none --entrypoint /bin/sh \

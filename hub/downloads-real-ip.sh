@@ -95,6 +95,11 @@ case "$HEADER" in
     "" | *[!A-Za-z0-9-]*) fail "FORZA_HUB_DOWNLOADS_REAL_IP_HEADER is not a header name" ;;
 esac
 [ "${#HEADER}" -le 64 ] || fail "FORZA_HUB_DOWNLOADS_REAL_IP_HEADER is not a header name"
+# nginx reads every line of the header (the last one counts) only for this exact spelling, and
+# just the first line of any other header.
+if [ "$(printf '%s' "$HEADER" | tr 'A-Z' 'a-z')" = "x-forwarded-for" ]; then
+    HEADER=X-Forwarded-For
+fi
 for p in $PROXIES; do
     why="$(check "$p")"
     [ -z "$why" ] || fail "FORZA_HUB_DOWNLOADS_PROXY: \"$p\" $why"

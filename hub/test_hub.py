@@ -70,6 +70,18 @@ def flat_dds(size, bc7=False):
     return bytes(head) + body
 
 
+def png_noise(n):
+    """A PNG of about n bytes that does not compress (a detailed texture)."""
+    side = max(8, int((n / 4) ** 0.5))
+    raw = b"".join(b"\x00" + os.urandom(4 * side) for _ in range(side))
+    import zlib as z
+
+    def chunk(t, d):
+        return struct.pack(">I", len(d)) + t + d + struct.pack(">I", z.crc32(t + d) & 0xFFFFFFFF)
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 6, 0, 0, 0))
+            + chunk(b"IDAT", z.compress(raw, 0)) + chunk(b"IEND", b""))
+
+
 def png(w=8, h=8):
     import zlib as z
     raw = b"".join(b"\x00" + b"\x80\x40\x20\xff" * w for _ in range(h))
@@ -288,6 +300,21 @@ class Bombs(Base):
         self.assertTrue(self.check(data, "pack", hub_check.Limits(total_ratio_floor=unpacked, max_total_ratio=1)).ok)
         self.refused(data, "in all, it unpacks to more", "pack",
                      hub_check.Limits(total_ratio_floor=unpacked - 1, max_total_ratio=1))
+
+    def test_packs_of_flat_textures(self):
+        # Only flat 4096x4096 BC7 textures: 23 fit under the 512 MB floor, the 24th does not.
+        one = len(flat_dds(4096, True))
+        self.assertTrue(23 * one <= hub_check.Limits().total_ratio_floor < 24 * one)
+        # With no floor, the ratio alone (50): flat textures with 1% of the bytes in detailed ones
+        # are refused, with 3% they pass.
+        flat = dict(PACK, **{"flat/%016x.dds" % (0x1000 + i): rgba8_flat(256, 256) for i in range(40)})
+        size = sum(len(v) for v in flat.values())
+        no_floor = hub_check.Limits(total_ratio_floor=0)
+        for share, ok in ((0.01, False), (0.03, True)):
+            with self.subTest(share=share):
+                detailed = dict(flat, **{"detailed/fedcba9876543210.png": png_noise(int(size * share))})
+                r = self.check(make_zip(detailed), "pack", no_floor)
+                self.assertEqual(r.ok, ok, r.reason)
 
     def test_honest_uploads_pass_the_default_limits(self):
         # That 50 MB pack of flat-colour textures (an honest pack can be all flat), under the floor.

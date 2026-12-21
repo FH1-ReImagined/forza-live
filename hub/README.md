@@ -53,11 +53,12 @@ The accounts service's side (the routes, the admin, the settings) is in
    - **Special entries:** links, devices and other special files, encrypted entries, and any
      compression but stored and deflated.
    - **Zip bombs:** a zip that unpacks to more than 50 times its own size in all (above 512 MB:
-     honest uploads unpack to 1 to 1.5 times their size, text about 6, and packs of flat-colour
-     textures, which compress hundreds of times, stay far under 512 MB); an entry that unpacks
-     to more than 100 times its packed size (above 128 MB: a flat or smooth texture from Make HD
-     pack packs 100 to 700 times, and a 4096x4096 one with its mips is 22 MB as BC7, 90 MB
-     uncompressed);
+     honest uploads unpack to 1 to 1.5 times their size, text about 6). Flat textures from Make
+     HD pack at 4x (2.8 to 22 MB each, packing 100 to 700 times) pass the per-file rule below
+     and are judged by this one: a pack of only flat 4096x4096 BC7 textures is refused at the
+     24th, while one with 3% or more of its bytes in detailed textures passes. An entry that
+     unpacks to more than 100 times its packed size (above 128 MB; a 4096x4096 texture with its
+     mips is 22 MB as BC7, 90 MB uncompressed);
      more than 4 GB unpacked in all, 1 GB in one file, or 20,000 entries.
    - **Names** the game cannot use (plain printable ASCII without `:*?"<>|`, at most 255
      bytes), and names that differ only in case. A name that is both a file and a folder.
@@ -164,6 +165,12 @@ sees only `public`.
      the proxy wrote), so a header the proxy passes on untouched would let the visitor pick
      the address that is counted.
    - The PROXY protocol is not supported: the proxy sends the address in a header.
+   - Only `X-Forwarded-For` (written so, whatever case it is given in) is read from its last
+     line when a request has several. nginx reads any other header (`X-Real-IP`, say) from its
+     first line, so with another header the proxy must **replace** it, not add a line.
+   - The last address is right with exactly one proxy in front. With a second one in front of
+     it (a CDN, another relay), the last address would be that outer proxy's, and its visitors
+     would share one count.
    - A value that is not an IPv4 address or network (prefix 1-32), an IPv6 one (prefix 1-128;
      an IPv4 address written as IPv6 is refused: give its IPv4 form), or a header name stops
      the container. A prefix of 0 is refused: it would trust every address.
@@ -173,8 +180,9 @@ sees only `public`.
    - With the proxy set, the download host's access log records the visitors' addresses
      instead of the proxy's.
    - Besides the 4 connections per visitor, the whole host takes at most 200 at once (`limit_conn
-     whole_host` in `downloads.nginx.conf`), with or without a proxy set. An IPv6 visitor counts
-     per address, not per network.
+     whole_host` in `downloads.nginx.conf`), with or without a proxy set. It is a ceiling on the
+     host's resources, well under nginx's connections per worker: 50 visitors at their limit of
+     4. Raise it with the host's uplink. An IPv6 visitor counts per address, not per network.
 4. In the website's nginx, the upload route takes bigger bodies than the rest of `/api/`. Let
    nginx buffer each upload to its own disk first, so slow uploads hold no worker of the
    service:

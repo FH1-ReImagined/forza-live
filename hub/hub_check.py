@@ -100,8 +100,10 @@ class Limits:
     # with mips is 90 MB.
     ratio_floor: int = 128 << 20
     # The whole zip: at most max(total_ratio_floor, max_total_ratio x its size) unpacked. Honest
-    # uploads unpack to 1-1.5 times their size (textures, binary game files) and about 6 (text);
-    # packs of flat-colour textures far more, but they are small (500 of 256x256: 131 MB).
+    # uploads unpack to 1-1.5 times their size (textures, binary game files) and about 6 (text).
+    # Flat textures pack hundreds of times; they are judged here: a pack of only flat 4096x4096
+    # BC7 textures from Make HD pack (22 MB each) is refused at the 24th, and one with 3% or more
+    # of its bytes in detailed textures passes (up to the 4 GB cap).
     max_total_ratio: int = 50
     total_ratio_floor: int = 512 << 20
 
