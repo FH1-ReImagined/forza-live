@@ -29,7 +29,8 @@ browser --GET--> TLS proxy --> hub-downloads (nginx, another host name, attachme
 | `test_hub.py` | their tests (a stand-in for clamscan; `FORZA_GAME_REPO=<game repo>` also adds the clean zips with the launcher's own Add mod and Add pack) |
 | `test_image.sh` | the image with the real ClamAV, run as compose runs it (no network, read-only), on test uploads |
 | `Dockerfile`, `freshclam.conf` | the image of the worker and of its signature updater |
-| `downloads.nginx.conf`, `downloads.http.conf` | the download host |
+| `downloads.nginx.conf`, `downloads.http.conf`, `downloads-real-ip.sh` | the download host, and the visitor's address behind the TLS proxy |
+| `test_downloads.sh` | the download host's image, run as compose runs it: whose connections its limit counts, with and without a trusted proxy |
 | `compose.yaml` | the hub's containers: `hub-init`, `hub-scanner`, `hub-signatures`, `hub-downloads` |
 
 The accounts service's side (the routes, the admin, the settings) is in
@@ -51,7 +52,10 @@ The accounts service's side (the routes, the admin, the settings) is in
    - **Zip slip:** absolute paths, drive letters, `..`, `.` or empty parts, backslashes.
    - **Special entries:** links, devices and other special files, encrypted entries, and any
      compression but stored and deflated.
-   - **Zip bombs:** an entry that unpacks to more than 100 times its packed size (above 1 MB);
+   - **Zip bombs:** a zip that unpacks to more than 50 times its own size in all (above 512 MB:
+     honest uploads unpack to 1 to 1.5 times their size, text about 6, and packs of flat-colour
+     textures, which compress hundreds of times, stay far under 512 MB); an entry that unpacks
+     to more than 100 times its packed size (above 1 MB);
      more than 4 GB unpacked in all, 1 GB in one file, or 20,000 entries.
    - **Names** the game cannot use (plain printable ASCII without `:*?"<>|`, at most 255
      bytes), and names that differ only in case. A name that is both a file and a folder.
@@ -145,7 +149,16 @@ sees only `public`.
 3. Put `hub-downloads` behind the TLS proxy at the download host name. Use a host name that is
    not the website's. A domain of its own is best: then the download host is another site
    entirely, and none of the website's cookies can ever be sent to it. Pin
-   `nginx-unprivileged` by digest.
+   `nginx-unprivileged` by digest. Tell it the proxy's address, so its limit of 4 connections
+   per visitor counts visitors, not the proxy (`downloads-real-ip.sh` writes nginx's
+   `set_real_ip_from` and `real_ip_header` from these when the container starts):
+
+   | Variable | Default | |
+   |----------|---------|-|
+   | `FORZA_HUB_DOWNLOADS_PROXY` | none | the TLS proxy's address or network as the download host sees it (`<proxy-ip>` or `<proxy-network-cidr>`; several: spaces or commas between them). The visitor's address is taken from the header below only on connections from there. Unset: no address is trusted, every connection counts as where it comes from, and the header is never read |
+   | `FORZA_HUB_DOWNLOADS_REAL_IP_HEADER` | `X-Forwarded-For` | the header the proxy puts the visitor's address in (`X-Real-IP` for one that sets that) |
+
+   A value that is not an address, a network or a header name stops the container.
 4. In the website's nginx, the upload route takes bigger bodies than the rest of `/api/`. Let
    nginx buffer each upload to its own disk first, so slow uploads hold no worker of the
    service:
@@ -180,6 +193,7 @@ refuse and take down. The same steps from the command line: `python manage.py hu
     python3 -m unittest discover -s hub -p 'test_*.py' -v
     FORZA_GAME_REPO=<the game's repository> python3 -m unittest discover -s hub -p 'test_*.py'
     hub/test_image.sh       # builds the image, runs it with no network on test uploads
+    hub/test_downloads.sh   # the download host: its per-visitor limit, with and without a trusted proxy
 
 `test_image.sh` uses a signature made for the test (the EICAR test string), so it downloads no
 signatures.

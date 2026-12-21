@@ -43,6 +43,15 @@ def dds(w=64, h=64, fourcc=b"DXT1", short=False):
     return bytes(head) + b"\x11" * (body - (1 if short else 0))
 
 
+def rgba8_flat(w, h, colour=b"\x5a\x5a\x5a\xff"):
+    """An uncompressed RGBA8 DDS of one colour (compresses several hundred times)."""
+    head = bytearray(128)
+    head[0:4] = b"DDS "
+    struct.pack_into("<IIII", head, 4, 124, 0x1007, h, w)
+    struct.pack_into("<I4sIIII", head, 80, 0x41, b"\0\0\0\0", 32, 0xFF, 0xFF00, 0xFF0000)
+    return bytes(head) + colour * (w * h)
+
+
 def png(w=8, h=8):
     import zlib as z
     raw = b"".join(b"\x00" + b"\x80\x40\x20\xff" * w for _ in range(h))
@@ -222,6 +231,40 @@ class Bombs(Base):
         self.refused(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (8 << 20)})), "zip bomb")
         ok = hub_check.Limits(max_ratio=100000)
         self.assertTrue(self.check(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (8 << 20)})), limits=ok).ok)
+
+    def test_the_whole_zips_expansion(self):
+        # Many entries, each too small to be judged by its own ratio: 200 flat 256x256 RGBA8 (50 MB)
+        # in a zip of a few hundred KB. With a floor of 4 MB: refused at the first byte over the
+        # cap, so no more than the cap was unpacked.
+        small = dict(PACK, **{"flat/%016x.dds" % (0x1000 + i): rgba8_flat(256, 256) for i in range(200)})
+        data = make_zip(small)
+        limits = hub_check.Limits(total_ratio_floor=4 << 20)
+        cap = max(4 << 20, len(data) * limits.max_total_ratio)
+        self.assertLess(cap, 200 * (256 * 256 * 4))
+        self.refused(data, "in all, it unpacks to more than 50 times its size", "pack", limits)
+        written = sum(p.stat().st_size for p in (self.root / ("w%d" % self.n)).iterdir())
+        self.assertLessEqual(written, cap + hub_check.CHUNK)
+        # Both sides of N x the zip's size (no floor).
+        unpacked = sum(len(v) for v in small.values())
+        over = unpacked // len(data) + 1          # N x size >= what it unpacks to
+        self.assertTrue(self.check(data, "pack", hub_check.Limits(total_ratio_floor=0, max_total_ratio=over)).ok)
+        under = (unpacked - 1) // len(data)       # N x size < what it unpacks to
+        self.refused(data, "in all, it unpacks to more than %d times its size" % under, "pack",
+                     hub_check.Limits(total_ratio_floor=0, max_total_ratio=under))
+        # Both sides of the floor (a ratio of 1).
+        self.assertTrue(self.check(data, "pack", hub_check.Limits(total_ratio_floor=unpacked, max_total_ratio=1)).ok)
+        self.refused(data, "in all, it unpacks to more", "pack",
+                     hub_check.Limits(total_ratio_floor=unpacked - 1, max_total_ratio=1))
+
+    def test_honest_uploads_pass_the_default_limits(self):
+        # That 50 MB pack of flat-colour textures (an honest pack can be all flat), under the floor.
+        flat = dict(PACK, **{"flat/%016x.dds" % (0x1000 + i): rgba8_flat(256, 256) for i in range(200)})
+        self.assertTrue(self.check(make_zip(flat), "pack").ok)
+        # Textures and game files that do not compress (as compressed DDS, PNG and most game files).
+        busy = dict(MOD, **{"media/a.bin": os.urandom(2 << 20), "media/b.bin": os.urandom(2 << 20)})
+        self.assertTrue(self.check(make_zip(busy)).ok)
+        defaults = hub_check.Limits()
+        self.assertEqual((defaults.max_total_ratio, defaults.total_ratio_floor), (50, 512 << 20))
 
     def test_the_whole_one_file_and_the_count(self):
         data = make_zip(dict(MOD, **{"media/a.bin": os.urandom(300_000), "media/b.bin": os.urandom(300_000)}))
