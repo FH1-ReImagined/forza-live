@@ -52,6 +52,24 @@ def rgba8_flat(w, h, colour=b"\x5a\x5a\x5a\xff"):
     return bytes(head) + colour * (w * h)
 
 
+def flat_dds(size, bc7=False):
+    """A flat-colour BC1 or BC7 DDS with all its mips, as Make HD pack writes one."""
+    head = bytearray(128)
+    head[0:4] = b"DDS "
+    levels = size.bit_length()
+    struct.pack_into("<IIII", head, 4, 124, 0x21007, size, size)
+    struct.pack_into("<I", head, 28, levels)
+    if bc7:
+        struct.pack_into("<I4s", head, 80, 0x4, b"DX10")
+        head += struct.pack("<IIIII", 98, 3, 0, 1, 0)
+        block = bytes([0x40, 0xb4, 0x2d, 0x5a, 0xa5, 0x96, 0x4b, 0xfe, 0x7f]) + b"\x00" * 7
+    else:
+        struct.pack_into("<I4s", head, 80, 0x4, b"DXT1")
+        block = struct.pack("<HHI", 0x5bd2, 0x5bd2, 0)
+    body = b"".join(block * max(1, (size >> i) // 4) ** 2 for i in range(levels))
+    return bytes(head) + body
+
+
 def png(w=8, h=8):
     import zlib as z
     raw = b"".join(b"\x00" + b"\x80\x40\x20\xff" * w for _ in range(h))
@@ -228,9 +246,23 @@ class AllowList(Base):
 
 class Bombs(Base):
     def test_the_ratio(self):
-        self.refused(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (8 << 20)})), "zip bomb")
-        ok = hub_check.Limits(max_ratio=100000)
+        low = hub_check.Limits(ratio_floor=1 << 20)
+        self.refused(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (8 << 20)})), "zip bomb", limits=low)
+        ok = hub_check.Limits(ratio_floor=1 << 20, max_ratio=100000)
         self.assertTrue(self.check(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (8 << 20)})), limits=ok).ok)
+        # Both sides of the floor: an entry up to it is not judged by its own ratio.
+        floor = hub_check.Limits(ratio_floor=2 << 20)
+        self.assertTrue(self.check(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * (2 << 20)})), limits=floor).ok)
+        self.refused(make_zip(dict(MOD, **{"media/zeros.bin": b"\x00" * ((2 << 20) + 1)})), "zip bomb", limits=floor)
+        self.assertEqual(hub_check.Limits().ratio_floor, 128 << 20)
+
+    def test_flat_textures_from_make_hd_pack(self):
+        # A flat-colour texture upscaled 4x and compressed with its mips: 2048x2048 BC1 (2.8 MB,
+        # packs about 680 times) and 4096x4096 BC7 (22 MB, about 510 times). Both pass.
+        for size, bc7 in ((2048, False), (4096, True)):
+            with self.subTest(size=size, bc7=bc7):
+                r = self.check(make_zip(dict(PACK, **{"hd/0123456789abcdee.dds": flat_dds(size, bc7)})), "pack")
+                self.assertTrue(r.ok, r.reason)
 
     def test_the_whole_zips_expansion(self):
         # Many entries, each too small to be judged by its own ratio: 200 flat 256x256 RGBA8 (50 MB)
@@ -241,15 +273,16 @@ class Bombs(Base):
         limits = hub_check.Limits(total_ratio_floor=4 << 20)
         cap = max(4 << 20, len(data) * limits.max_total_ratio)
         self.assertLess(cap, 200 * (256 * 256 * 4))
-        self.refused(data, "in all, it unpacks to more than 50 times its size", "pack", limits)
+        r = self.refused(data, "in all, it unpacks to more than %d MB" % (cap >> 20), "pack", limits)
+        self.assertIn("split it into smaller packs or mods", r.reason)
         written = sum(p.stat().st_size for p in (self.root / ("w%d" % self.n)).iterdir())
-        self.assertLessEqual(written, cap + hub_check.CHUNK)
+        self.assertLessEqual(written, cap)   # each chunk is checked before it is written
         # Both sides of N x the zip's size (no floor).
         unpacked = sum(len(v) for v in small.values())
         over = unpacked // len(data) + 1          # N x size >= what it unpacks to
         self.assertTrue(self.check(data, "pack", hub_check.Limits(total_ratio_floor=0, max_total_ratio=over)).ok)
         under = (unpacked - 1) // len(data)       # N x size < what it unpacks to
-        self.refused(data, "in all, it unpacks to more than %d times its size" % under, "pack",
+        self.refused(data, "in all, it unpacks to more than %d MB" % ((len(data) * under) >> 20), "pack",
                      hub_check.Limits(total_ratio_floor=0, max_total_ratio=under))
         # Both sides of the floor (a ratio of 1).
         self.assertTrue(self.check(data, "pack", hub_check.Limits(total_ratio_floor=unpacked, max_total_ratio=1)).ok)

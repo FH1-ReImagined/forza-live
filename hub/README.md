@@ -30,7 +30,7 @@ browser --GET--> TLS proxy --> hub-downloads (nginx, another host name, attachme
 | `test_image.sh` | the image with the real ClamAV, run as compose runs it (no network, read-only), on test uploads |
 | `Dockerfile`, `freshclam.conf` | the image of the worker and of its signature updater |
 | `downloads.nginx.conf`, `downloads.http.conf`, `downloads-real-ip.sh` | the download host, and the visitor's address behind the TLS proxy |
-| `test_downloads.sh` | the download host's image, run as compose runs it: whose connections its limit counts, with and without a trusted proxy |
+| `test_downloads.sh` | the download host's image, run as compose runs it: whose connections its limits count, with and without a trusted proxy, its ceiling, and the values it refuses |
 | `compose.yaml` | the hub's containers: `hub-init`, `hub-scanner`, `hub-signatures`, `hub-downloads` |
 
 The accounts service's side (the routes, the admin, the settings) is in
@@ -55,7 +55,9 @@ The accounts service's side (the routes, the admin, the settings) is in
    - **Zip bombs:** a zip that unpacks to more than 50 times its own size in all (above 512 MB:
      honest uploads unpack to 1 to 1.5 times their size, text about 6, and packs of flat-colour
      textures, which compress hundreds of times, stay far under 512 MB); an entry that unpacks
-     to more than 100 times its packed size (above 1 MB);
+     to more than 100 times its packed size (above 128 MB: a flat or smooth texture from Make HD
+     pack packs 100 to 700 times, and a 4096x4096 one with its mips is 22 MB as BC7, 90 MB
+     uncompressed);
      more than 4 GB unpacked in all, 1 GB in one file, or 20,000 entries.
    - **Names** the game cannot use (plain printable ASCII without `:*?"<>|`, at most 255
      bytes), and names that differ only in case. A name that is both a file and a folder.
@@ -158,7 +160,21 @@ sees only `public`.
    | `FORZA_HUB_DOWNLOADS_PROXY` | none | the TLS proxy's address or network as the download host sees it (`<proxy-ip>` or `<proxy-network-cidr>`; several: spaces or commas between them). The visitor's address is taken from the header below only on connections from there. Unset: no address is trusted, every connection counts as where it comes from, and the header is never read |
    | `FORZA_HUB_DOWNLOADS_REAL_IP_HEADER` | `X-Forwarded-For` | the header the proxy puts the visitor's address in (`X-Real-IP` for one that sets that) |
 
-   A value that is not an address, a network or a header name stops the container.
+   - The proxy must **overwrite or append** that header. nginx takes its last address (the one
+     the proxy wrote), so a header the proxy passes on untouched would let the visitor pick
+     the address that is counted.
+   - The PROXY protocol is not supported: the proxy sends the address in a header.
+   - A value that is not an IPv4 address or network (prefix 1-32), an IPv6 one (prefix 1-128;
+     an IPv4 address written as IPv6 is refused: give its IPv4 form), or a header name stops
+     the container. A prefix of 0 is refused: it would trust every address.
+   - `downloads-real-ip.sh` must keep its **executable bit** when the files are copied to a
+     server: the image skips a script that is not executable with only a log line, and the
+     download host then counts every visitor as the proxy again.
+   - With the proxy set, the download host's access log records the visitors' addresses
+     instead of the proxy's.
+   - Besides the 4 connections per visitor, the whole host takes at most 200 at once (`limit_conn
+     whole_host` in `downloads.nginx.conf`), with or without a proxy set. An IPv6 visitor counts
+     per address, not per network.
 4. In the website's nginx, the upload route takes bigger bodies than the rest of `/api/`. Let
    nginx buffer each upload to its own disk first, so slow uploads hold no worker of the
    service:
