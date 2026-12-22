@@ -590,7 +590,8 @@ def check(path, kind, work, limits=None):
                     # may read one that is not this kind's own (Add mod on a pack with media/, a
                     # pack whose textures sit in a folder). Only the kind's own feeds the listing.
                     with open(disk, "rb") as f:
-                        parsed[low] = manifest(f.read(MANIFEST_MAX + 1), rel)
+                        # By its path in the clean zip (launcher_spelling has made its name lower case).
+                        parsed[rel] = manifest(f.read(MANIFEST_MAX + 1), rel)
                 elif suffix(rel) in (".txt", ".md") and size > DOC_MAX and "/" not in rel:
                     refuse('"%s" is bigger than 1 MB' % _shown(rel))
                 if kind == PACK and FINGERPRINT.fullmatch(low.rsplit("/", 1)[-1]):

@@ -382,6 +382,12 @@ class AllowList(Base):
         # Two folders: it stops above them.
         r = self.check(make_zip(dict(deep, **{"a/c/fedcba9876543210.dds": dds()})), "pack")
         self.assertEqual(r.manifest, {})
+        # A folder with capitals, and the manifest spelt Pack.toml (written pack.toml in the clean zip).
+        r = self.check(make_zip({"a/Deep Roads/Pack.toml": b'name = "Deep roads"\n',
+                                 "a/Deep Roads/0123456789abcdef.dds": dds()}), "pack")
+        self.assertTrue(r.ok, r.reason)
+        self.assertEqual(r.manifest, {"name": "Deep roads"})
+        self.assertIn("Deep Roads/pack.toml", [rel for rel, _, _ in r.files])
         self.assertEqual(hub_check.launcher_pack_root(["b/pack.toml", "b/x.dds"]), "b/")
         self.assertEqual(hub_check.launcher_pack_root(["pack.toml", "b/x.dds"]), "")
 
