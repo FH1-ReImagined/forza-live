@@ -14,15 +14,15 @@ For each item in **Hub items**:
 
 1. **Read the item's page.** Title, description, version, the manifest (the four fields the
    launcher shows), `files`, `unpacked`, `scanner`, and `names` (the first 500 paths).
-2. **Look at the uploader.** `uploaded by` is the account id. In **Accounts**, search for it: is
-   it suspended, what do its audit events say? In **Hub items**, search for it without the dash:
-   its other uploads, refused ones and reports on live ones.
+2. **Look at the uploader.** `uploaded by` is the account id. In **Users**, search for it: is
+   it suspended (not active), what do its audit events say? In **Hub items**, search for it
+   without the dash: its other uploads, refused ones and reports on live ones.
 3. **Download the clean zip** (the item's **Download the clean zip** link). It is the exact file
    that Approve publishes. Check its SHA-256 against the item's `sha256`. Open its files only with
-   a text editor or an image viewer.
+   a text editor or an image viewer, in the [review account](#the-review-copy) if you have one.
 4. **Read the text files:** `mod.toml` or `pack.toml`, and every `.txt` and `.md` file.
 5. **Sort the item** with [the table below](#what-needs-a-load-test): a texture pack, a mod that
-   needs a short load test, or a mod that needs the full one.
+   needs the [short load test](#the-load-test), or a mod that needs the full one.
 6. **Texture pack:** look at the textures (all of them for a small pack, at least 20 and the
    largest ones for a big one). Check `pack.toml` for `preload = true` on a big pack. No load test.
 7. **Mod:** do the [load test](#the-load-test) in the review copy, offline.
@@ -54,7 +54,8 @@ service's upload route):
   images.
 - Every `mod.toml` and `pack.toml` is UTF-8 TOML of at most 64 KB, and the four fields the
   launcher shows have no markup, no character reference and no hidden character.
-- ClamAV, with fresh signatures, found nothing.
+- ClamAV found nothing, with the signatures the updater fetches. Their age is not checked: the
+  worker only waits until there are signatures at all.
 - The clean zip holds only the checked files, in one folder named after the item; approval checks
   its SHA-256 again before it copies it.
 
@@ -96,33 +97,56 @@ update):
 | Folder under `media/`, types | What the game does with it | The worst a bad file does | Test |
 |---|---|---|---|
 | `stringtables/<language>/` `.str`; `.txt` beside car and UI files; `ui/fonts/` `.dt`, `.ini` | the text of menus, cars and events; fonts | offensive or misleading text in menus; missing text; a crash on one screen | short |
-| `ui/` `.bgf`, `.bsg`, `.fbf` (scenes), `ui/textures/` `.xds`, `ui/new map/` `.jpg` | menus, the map | a menu that does not open or closes the game (a soft lock if it is the pause menu or the career) | short |
-| `.dds`, `.png`, `.jpg`, `.tga`, `.xds` elsewhere (`dynamicpost/colourgradingmaps/`, car textures) | read by the game itself, not through the texture pack path | an offensive picture; a crash on a damaged file | short, and look at them |
+| `ui/scenes/` `.bgf`, `.bsg`, `.fbf` | menu scenes; the menus run Lua behaviours (`Behaviors/UI4/EventFire.lua` in the disc's `UI.zip`) set up by attributes stored in the scenes | a menu that does not open or closes the game (a soft lock if it is the pause menu or the career); a button that fires another game event (what a changed scene can trigger is not known) | full |
+| `.dds`, `.jpg`, `.tga`, `.xds` (`ui/textures/`, the map in `ui/new map/`, `dynamicpost/colourgradingmaps/`, car textures) | read by the game itself, not through the texture pack path. The game's own files (its archives, loose files and the title update; DLC not checked) hold no `.png`: a mod's `.png` is added, and nothing asks for it | an offensive picture; a crash on a damaged file | short, and look at them |
 | `audio/`, `tracks/colorado/` `.fsb`, `.fev`, `.soundscape`, `.xml` | sound banks and their settings | silence, noise, a crash | short, and listen |
 | `camera/*.ini`, `controllerffb.ini`, `controllerrumble.xml` | cameras, force feedback, rumble | an unusable camera or wheel; a crash | short |
+| `physics/` (`PhysicsSettings.ini`, `PI.xml`, `surfaceTypes.xml`, `CollObjects.xml`, `SecondaryTypes.xml`; Title Update 4 has its own `surfacetypes.xml`), `gametunablesettings/` (`GameTunableSettings.ini`, `AIRacing.xml`, `Fame.xml`, `OnlineFame.xml`, `OnlinePrizeTombola.xml`, `WristbandLevels.xml`, `PostRaceOptions/`) | how every car drives and grips, its PI, the opponents, fame, rewards and wristbands | every car drives differently, and those results rank as stock; changed rewards and progress in the save | full; ask before approving |
 | `db/gamedb.slt` (SQLite) | cars, parts, prices, the career's data | cars and parts that drive differently and go into the save; a career that does not load; results that rank against the stock game | full; ask before approving |
 | `cars/<car>/`, `cars/shared/`, `cars/driver/`, `wheels/` `.carbin`, `.xds`, `.tga`, `.gr2`, `.skinbin`, `.fmbin`, `.xpr`, `.bgf`, `.bsg`, `.fbf`, `.txt` | car models, materials, damage, the driver, animations | a crash when the car loads (garage, autoshow, a race with it in the field); an offensive model; for other players, a placeholder car | full |
 | `livery/vinyls/`, `livery/decals/` `.carbin` | the Paint Shop's vinyls and decals | an offensive shape; the Paint Shop does not open | full |
-| `gamemodes/`, `aiopenworld/` `.xml`, `.owt`, other settings `.xml` | events, their rules and rewards, the routes of the computer's drivers | an event that cannot be finished, changed rewards, opponents that do not drive | full |
+| `gamemodes/`, `aiopenworld/` `.xml`, `.owt` | events, their rules and rewards, the routes of the computer's drivers | an event that cannot be finished, changed rewards, opponents that do not drive | full |
 | `tracks/colorado/` `.pgeo`, `.pvsz`, `.fiz`, `.bin`, `.bix`, `.bundle`; `spectators/` `.skinbin`, `.bin` | the world's models, textures, streamed zones and collision, the crowds | a crash or a hang where the zone loads; driving through walls or falling through the world | full, drive there |
 | `shaders/`, `tracks/colorado/` `.fxobj` | the game's compiled shaders | broken pictures, a crash, a hung graphics card | full |
 | `profileschema/forzaprofile.sch` | the profile's settings and their defaults (the controller deadzones, for one) | a profile the game reads differently with and without the mod (not tried) | full; ask before approving |
 
+A folder the table does not name gets the full test. Not named today: `brakes/`, `carlights/`,
+`carchallenges/`, `effects/`, `renderscenarios/`, `realtimesky/`, `animatedobjects/`,
+`navigation/`, `speech/`, `camera/*.xml`, and the loose files at the top of `media/`
+(`zipmanifest.xml`, `FilesToCache.xml`, `DemoConfigs.xml`, `ThumbnailCamSettings.xml`,
+`UICarTargetCameraPresets.xml`).
+
 Online, nothing checks a player's mods ([`docs/modding.md`](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/blob/main/docs/modding.md#restrictions)):
 
 - A mod with files under `media/db/`, `media/cars/` or `media/wheels/` is named to the other
-  players of a session in a chat notice (its `mod.toml` name, else its folder, cut to 32 ASCII
-  characters), and its cars are plain placeholders for players without it. That name is shown
-  to strangers: it must fit the content rules.
-- Of the mods a player has, the leaderboards keep off the ranked boards only those named in
-  `scores.UNRANKED_MODS` (`forza_live/competition/scores.py`; today one, `drag-tires`). A hub mod
-  is not on that list: a mod that makes a car faster puts its results on the boards as stock ones.
-  Leave such a mod in review and ask the other maintainers.
+  players of a session in a chat notice (its `mod.toml` name, else its folder; only ASCII
+  letters, digits, spaces and `. _ - ( )` are kept, up to 32), and its cars are plain
+  placeholders for players without it. That name is shown to strangers: it must fit the content
+  rules.
+- The server is never told which mods from the mods folder a player has. The game sends no
+  `X-Forza-Mods` today; the game's pull request that adds it
+  ([ForzaHorizon1-ReImagined#929](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/pull/929),
+  open) names only the launcher's own drag tires, and `scores.UNRANKED_MODS`
+  (`forza_live/competition/scores.py`) holds only `drag-tires` and the `<unreadable>` marker. So
+  every result driven with a hub mod ranks as a stock one. Leave a mod that changes how cars
+  perform in review and ask the other maintainers.
 
 ## The review copy
 
-A second copy of the launcher with a data folder of its own, so a test never touches your own
-career, mods or packs (the game repository's
+A copy of the game that a test cannot harm, set up once.
+
+**Where possible, a separate user account on the PC (or a virtual machine) for reviews.** The
+game in the review copy reads files that its readers were never meant to face, and so does your
+image viewer (the hub checks only that a mod's `.dds` and `.png` files start like images, and
+nothing of its `.jpg`, `.tga` or `.xds` files beyond the test for programs and archives). Both
+run as the user who starts them, who can read `live_identity.txt`: your driver's XUID, gamertag
+and signing key. That file is in the user's `Documents\forza\4D5309C9` (Windows) or
+`~/.local/share/forza/4D5309C9` (Linux), one for every launcher copy of that user except the
+Flatpak, which has its own. Another user account has its
+own identity, so going online there by mistake does not play as you. There, install the launcher
+as new: **Setup** with your game files and Title Update 4, **Build**; the career is a new one.
+
+**Otherwise, a second copy of the launcher with a data folder of its own** (the game repository's
 [`docs/launcher.md`](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/blob/main/docs/launcher.md#one-data-folder-portable-mode-786),
 "One data folder"):
 
@@ -132,18 +156,32 @@ career, mods or packs (the game repository's
    `--data <an empty folder>`.
 2. Its first start copies, once, your saves, save backups, settings, Title Update 4, the DLC and
    the extracted game; it copies no mods, texture packs or radio files and changes nothing in your
-   usual folders. The game is built again in it (**Setup**, **Build**).
-3. **Online > Servers:** select **Offline** and press **Use this server**. The settings came from
-   your usual copy, so check it: the **Play** page must say Offline. The online identity
-   (`live_identity.txt`) is one file for every copy on the PC: a review copy that goes online plays
-   as you, puts the mod's results on the boards and shows its name to other players.
-4. **Library > Saves:** **Create backup**, named for example "before reviews". **Back up before
+   usual folders. The game is built again in it (**Setup**, **Build**). Where the drive allows,
+   its `game` folder is hard links to your own extracted game: changing a file in one changes it
+   in the other. Change nothing in it by hand, only through **Add mod…**.
+3. The online identity is your own here (above): a review copy that goes online plays as you,
+   puts the mod's results on the boards and shows its name to other players.
+
+In either:
+
+1. **Online > Servers:** select **Offline** and press **Use this server**. A second copy took its
+   settings from your usual one, so check it: the **Play** page must say Offline.
+2. **Library > Saves:** **Create backup**, named for example "before reviews". **Back up before
    Play** stays on.
-5. Update it with every release, so you test what players have.
+3. Update it with every release, so you test what players have.
+
+The review copy is the Title Update 4 build, as most players' is. A file taken from the title
+update may not suit the base game ([`docs/modding.md`](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/blob/main/docs/modding.md#restrictions)):
+a mod whose log shows `in place of the title update's copy` is for Title Update 4. Its
+description should say so; otherwise it gets a test on a copy built without the title update
+before approval.
 
 ## The load test
 
-In the review copy, with no other mod or pack ticked:
+In the review copy, with no other mod or pack ticked. The **full test** is every step below. The
+**short test** leaves out, in step 3, the race, the garage and the Paint Shop, and step 6: it is
+the start, loading the career, every screen, sound or picture the mod changes (until the log
+shows `the game reads` for its files), the pause menu, the log and a look.
 
 1. **Mods > Mods: Add mod…**, **Zip file…**, the clean zip (players download it from the item's
    page and do the same; the launcher has no hub download yet,
@@ -153,14 +191,18 @@ In the review copy, with no other mod or pack ticked:
 2. **Play.** The **Play** page says Offline.
 3. **In the game, about 10 minutes:** the title screen and loading the career; 3 minutes of free
    roam where the mod's files are used (its car, its area, its event); one race; the garage and
-   the Paint Shop if it touches cars or liveries; the pause menu. Then close the game window, or
-   **Stop** in the launcher, which closes it the same way.
+   the Paint Shop if it touches cars or liveries; the pause menu. Then close the game window (with
+   **Settings > Advanced > Native pause menu (experimental)** on, the pause menu's **Quit** in
+   offline free roam also offers **Quit to desktop**, which waits for the save). Keep **Stop**
+   for a hung game: on Windows it asks the game to close and ends it 10 seconds later, even in
+   the middle of a save.
 4. **The log:** **Play > Open log folder**, `forza.log`.
    - `Mods: <name>: <n> file(s)`: it loaded. `Mods: skipped <mod>: <why>`, `Mods: not loaded:
      ...`, `Mods: cannot open ...`: refuse. `Mods: <mod>: left out ...`: a file the game does not
      use; find out which and why.
-   - `Mods: media/<path> from <mod>: in place of the title update's copy` or `added (over any copy
-     in the game's other archives)`: what it replaces. Compare with what the description says.
+   - `Mods: media/<path> from <mod>: in place of the title update's copy`, `added (over any copy
+     in the game's other archives)` or `over 64 MB, not in the archive` (it replaces a loose file):
+     what it replaces. Compare with what the description says.
    - `Mods: the game reads media/<path> (<name>)`: the game used that file. A file without this
      line was not tested: get to where the game uses it, or say so in your decision.
    - A crash: the **Play** page shows `The game stopped (exit code N).` with `Last errors in the
@@ -197,7 +239,9 @@ or take the item down.
 - **The game's own files:** a mod should hold only the files it changes. A whole car folder, a
   `gamedb.slt` with no change, many files of one archive copied over: ask what changed, or refuse.
   To compare one file with the game's, extract the original with the game repository's
-  `tools/unzip21.py ARCHIVE MEMBER OUTDIR` and compare their SHA-256.
+  `tools/unzip21.py ARCHIVE MEMBER OUTDIR` and compare their SHA-256. Most members are
+  compressed, and for those it needs `tools/unxmem`, which is not in the repository: build it
+  first from `tools/unxmem.c` with the SDK's libmspack (the command is at the top of that file).
 - **Other people's work:** models, sounds or textures from other games, paid mods, and other
   authors' mods shared without their permission are refused. That includes what the launcher's
   **Import FM4 cars…** and **Import FM4 tracks…** make from a player's own Forza Motorsport 4
@@ -213,9 +257,9 @@ give the reason, refuse from the accounts service's command line instead:
 
     python manage.py hub refuse <id> --why "<text>"
 
-The uploader sees `It was refused: <text>.` on their account page (at most 250 characters; the
-final full stop is added). They can fix it and upload it again as a new item. Texts to adapt, the
-parts in brackets made specific:
+The uploader sees `It was refused: <text>.` under "Your uploads" on the hub page (`mods.html`;
+the text at most 250 characters, the final full stop added). They can fix it and upload it again
+as a new item. Texts to adapt, the parts in brackets made specific:
 
 - **Crash:** `the game closed when it loaded the mod ([in free roam near X / when the car loaded]), with nothing else installed. Add it to your own game with Add mod, check the Mods: lines in forza.log, and upload a fixed version`
 - **Files it should not replace:** `it holds game files it does not change ([media/db/gamedb.slt, unchanged]). Keep only the files you changed, then upload it again`. For a file that does harm: `it replaces [media/...], which [breaks the career when the mod is removed / ...]. Leave that file out and upload it again`
@@ -239,3 +283,6 @@ It would need:
 - **Approve** to stop, or ask, when an item holds one that is not cleared;
 - tests. The worker stays as it is (no network, nothing read from the admin): the check belongs
   at approval.
+
+Apart from the switch, the worker could also refuse to scan with signatures older than a set
+age; today it only waits until there are some.
