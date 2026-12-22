@@ -13,7 +13,10 @@ Once, before your first review: set up a [review copy](#the-review-copy) of the 
 For each item in **Hub items**:
 
 1. **Read the item's page.** Title, description, version, the manifest (the four fields the
-   launcher shows), `files`, `unpacked`, `scanner`, and `names` (the first 500 paths).
+   launcher shows), `files`, `unpacked`, `scanner`, and `names` (the first 500 paths). `scanner`
+   is the ClamAV engine and the signatures the upload was scanned with: `ClamAV 1.4.3, daily
+   27500 of 2026-12-21 08:12 UTC`. Their date should be at most a few days before the item's
+   `updated` time. Items scanned before the signatures were recorded show the engine only.
 2. **Look at the uploader.** `uploaded by` is the account id. In **Users**, search for it: is
    it suspended (not active), what do its audit events say? In **Hub items**, search for it
    without the dash: its other uploads, refused ones and reports on live ones.
@@ -54,8 +57,10 @@ service's upload route):
   images.
 - Every `mod.toml` and `pack.toml` is UTF-8 TOML of at most 64 KB, and the four fields the
   launcher shows have no markup, no character reference and no hidden character.
-- ClamAV found nothing, with the signatures the updater fetches. Their age is not checked: the
-  worker only waits until there are signatures at all.
+- ClamAV found nothing, with the signatures the updater fetches, whose `daily` database was at
+  most 3 days old (`FORZA_HUB_SIGNATURES_MAX_DAYS`, by default) when the scan started. With no
+  signatures, no readable `daily`, or an older one, the worker scans nothing: the uploads wait as
+  `queued`.
 - The clean zip holds only the checked files, in one folder named after the item; approval checks
   its SHA-256 again before it copies it.
 
@@ -285,6 +290,3 @@ It would need:
 - **Approve** to stop, or ask, when an item holds one that is not cleared;
 - tests. The worker stays as it is (no network, nothing read from the admin): the check belongs
   at approval.
-
-Apart from the switch, the worker could also refuse to scan with signatures older than a set
-age; today it only waits until there are some.

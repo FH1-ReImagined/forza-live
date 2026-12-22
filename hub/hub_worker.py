@@ -25,6 +25,15 @@ result, written last (so a result is always whole):
 "error" means the check itself failed (ClamAV missing, its signatures missing, a timeout): the
 upload is not judged and can be sent again.
 
+"scanner" is the engine and the signatures the upload was scanned with: "ClamAV 1.4.3, daily
+27500 of 2026-12-21 08:12 UTC" (the daily database, daily.cvd or daily.cld, from its header).
+Nothing is scanned while there are no signatures, no daily database whose header can be read
+(a fresh main or bytecode does not stand in for it), or a daily older than
+FORZA_HUB_SIGNATURES_MAX_DAYS (3 by default): the jobs wait, and are done once the updater has
+fresh signatures. "off" there checks no age and needs no daily (only for tests with signatures
+of their own); any other value but a whole number of days from 1 to 365 stops the worker at its
+start.
+
   python3 -I hub_worker.py [--incoming /incoming] [--checked /checked] [--work /work]
                            [--clamav-db /clamav-db] [--clamscan clamscan] [--once]
 """
@@ -40,6 +49,7 @@ import signal
 import subprocess
 import sys
 import time
+from datetime import datetime
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -121,10 +131,11 @@ def clamscan(args, folder, names):
     raise RuntimeError("clamscan failed (%d): %s" % (out.returncode, (out.stderr or out.stdout).strip()[-300:]))
 
 
-def process(job, args, version):
-    """The result of a job (a dict); the clean zip is in place when it says ok."""
+def process(job, args, scanner):
+    """The result of a job (a dict); the clean zip is in place when it says ok. `scanner` is
+    scanner_text()."""
     jid, incoming, checked = job["id"], Path(args.incoming), Path(args.checked)
-    base = {"version": 1, "id": jid, "scanner": version}
+    base = {"version": 1, "id": jid, "scanner": scanner}
     upload = incoming / (jid + ".zip")
     try:
         size = upload.stat().st_size
@@ -169,7 +180,7 @@ def process(job, args, version):
 MAX_ATTEMPTS = 2
 
 
-def attempt(job, args, version):
+def attempt(job, args, scanner):
     """process(), never raising, and at most MAX_ATTEMPTS times per job: a job that crashed or
     was killed (out of memory) twice is refused, so one upload can never stop the queue."""
     marker = Path(args.work) / (job["id"] + ".attempts")
@@ -177,14 +188,14 @@ def attempt(job, args, version):
         tries = int(marker.read_text() or "0")
     except (OSError, ValueError):
         tries = 0
-    base = {"version": 1, "id": job["id"], "scanner": version}
+    base = {"version": 1, "id": job["id"], "scanner": scanner}
     if tries >= MAX_ATTEMPTS:
         marker.unlink(missing_ok=True)
         log.warning("hub: %s refused after %d attempts that did not finish", job["id"], tries)
         return dict(base, ok=False, error=False, reason="it could not be checked (it stopped the checker)")
     write_atomic(marker, str(tries + 1).encode())
     try:
-        return process(job, args, version)
+        return process(job, args, scanner)
     except Exception as e:  # noqa: BLE001: whatever a hostile file does, the queue goes on
         log.warning("hub: %s failed: %s", job["id"], type(e).__name__)
         return dict(base, ok=False, error=False, reason="it could not be read (%s)" % type(e).__name__)
@@ -193,6 +204,11 @@ def attempt(job, args, version):
 
 
 SIGNATURES = (".cvd", ".cld", ".cud", ".ndb", ".hdb", ".hsb", ".ldb", ".yar", ".yara")
+DAILY = ("daily.cvd", "daily.cld")  # as freshclam writes it: the header has its version and date
+DAY = 86400
+MAX_DAYS_DEFAULT = 3               # FORZA_HUB_SIGNATURES_MAX_DAYS
+AHEAD_SLACK = DAY                  # a date further ahead of this clock than this is not believed
+LOG_AGAIN = 3600                   # while the uploads wait, the reason is logged again this often
 
 
 def signatures_ready(folder):
@@ -203,12 +219,119 @@ def signatures_ready(folder):
         return False
 
 
+def max_age_setting(text):
+    """FORZA_HUB_SIGNATURES_MAX_DAYS as seconds: unset or empty is the default, "off" is None (no
+    age check). Anything else but a whole number of days from 1 to 365 is a ValueError."""
+    text = (text or "").strip()
+    if not text:
+        return MAX_DAYS_DEFAULT * DAY
+    if text.lower() == "off":
+        return None
+    if not (text.isascii() and text.isdigit()) or not 1 <= int(text) <= 365:
+        raise ValueError(text[:20])
+    return int(text) * DAY
+
+
+def database_header(path):
+    """(version, built: seconds since 1970, UTC) of a .cvd, .cld or .cud database, from its
+    512-byte header, without ClamAV and without the network:
+      ClamAV-VDB:<built, "21 Dec 2026 08-12 +0000">:<version>:<signatures>:<level>:<md5>:<dsig>:
+      <builder>:<built, in seconds; older databases leave it out>
+    padded with spaces. None when the file does not start with one."""
+    try:
+        with open(path, "rb") as f:
+            head = f.read(512)
+    except OSError:
+        return None
+    if len(head) < 512 or not head.startswith(b"ClamAV-VDB:"):
+        return None
+    try:
+        fields = head.decode("ascii").rstrip(" \0").split(":")
+    except UnicodeDecodeError:
+        return None
+    if len(fields) < 3 or not (fields[2].isdigit() and len(fields[2]) <= 10):
+        return None
+    if len(fields) > 8 and fields[8].isdigit() and len(fields[8]) <= 10:
+        built = int(fields[8])
+    else:
+        try:
+            built = int(datetime.strptime(fields[1], "%d %b %Y %H-%M %z").timestamp())
+        except ValueError:
+            return None
+    return (int(fields[2]), built) if 0 < built < 1 << 33 else None
+
+
+def signature_info(folder):
+    """The daily database (daily.cvd or daily.cld; the newer when both are there):
+    {"name": "daily", "version", "built"}, or None when neither has a header that can be read.
+    The age is daily's alone: main and bytecode change rarely, and a fresh one of them says
+    nothing about daily."""
+    best = None
+    for name in DAILY:
+        head = database_header(Path(folder) / name)
+        if head and (best is None or (head[1], head[0]) > (best["built"], best["version"])):
+            best = {"name": "daily", "version": head[0], "built": head[1]}
+    return best
+
+
+def utc(seconds):
+    return time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(seconds))
+
+
+def signatures(folder, max_age, now=None):
+    """(why, info): why the uploads must wait now (None when they may be scanned), and the daily
+    database (signature_info). max_age None checks no age."""
+    if not signatures_ready(folder):
+        return "no ClamAV signatures in %s yet" % folder, None
+    info = signature_info(folder)
+    if max_age is None:
+        return None, info
+    if info is None:
+        return "no daily ClamAV database (daily.cvd or daily.cld) with a header that can be read in %s" % folder, None
+    now = time.time() if now is None else now
+    shown = "%s %d of %s" % (info["name"], info["version"], utc(info["built"]))
+    if now - info["built"] > max_age:
+        return ("the daily ClamAV signatures (%s) are older than %d days: is the updater (hub-signatures) "
+                "getting updates?" % (shown, max_age // DAY)), info
+    if info["built"] - now > AHEAD_SLACK:
+        return "the daily ClamAV signatures (%s) are dated ahead of this clock: is the clock right?" % shown, info
+    return None, info
+
+
+def scanner_text(engine, info):
+    """The result's "scanner": the engine and the signatures (at most 80 characters)."""
+    if info is None:
+        return "%s, no daily database read" % engine[:50]
+    return "%s, %s %d of %s" % (engine[:30], info["name"], info["version"], utc(info["built"]))
+
+
+_waiting = {"why": None, "at": 0.0}
+
+
+def note_waiting(why):
+    """Logs why the uploads wait when the reason changes and once an hour while it lasts, and once
+    when they no longer wait (never at every poll)."""
+    now = time.monotonic()
+    if why is None:
+        if _waiting["why"] is not None:
+            log.info("hub: the ClamAV signatures are usable again: the uploads are checked")
+        _waiting.update(why=None)
+        return
+    if why != _waiting["why"] or now - _waiting["at"] >= LOG_AGAIN:
+        log.warning("hub: the uploads wait: %s", why)
+        _waiting.update(why=why, at=now)
+
+
 def once(args, version):
-    """Every job without a result, oldest first. The number done. Nothing is done while there
-    are no signatures yet: the jobs wait."""
+    """Every job without a result, oldest first. The number done. Nothing is done while the
+    signatures are missing, there is no readable daily database, or it is too old (signatures()):
+    the jobs wait, and the signatures are looked at again before each job. `version` is the
+    engine's."""
     incoming, checked = Path(args.incoming), Path(args.checked)
-    if not signatures_ready(args.clamav_db):
-        log.warning("hub: no ClamAV signatures in %s yet: the uploads wait", args.clamav_db)
+    max_age = getattr(args, "signatures_max_age", MAX_DAYS_DEFAULT * DAY)
+    why, _ = signatures(args.clamav_db, max_age)
+    note_waiting(why)
+    if why:
         return 0
     jobs = sorted((p for p in incoming.glob("*.json") if ID_RE.fullmatch(p.stem)), key=lambda p: p.stat().st_mtime)
     done = 0
@@ -220,8 +343,12 @@ def once(args, version):
         job = read_job(path)
         if job is None:
             continue
+        why, info = signatures(args.clamav_db, max_age)
+        note_waiting(why)
+        if why:
+            break
         started = time.monotonic()
-        result = attempt(job, args, version)
+        result = attempt(job, args, scanner_text(version, info))
         write_atomic(checked / path.name, json.dumps(result, separators=(",", ":")).encode())
         log.info("hub: %s (%s) %s in %.1f s%s", job["id"], job["kind"], "passed" if result["ok"] else "refused",
                  time.monotonic() - started, "" if result["ok"] else ": " + result["reason"])
@@ -238,10 +365,19 @@ def main():
     ap.add_argument("--clamscan", default="clamscan")
     ap.add_argument("--once", action="store_true", help="do the jobs waiting now, then stop")
     args = ap.parse_args()
+    try:
+        args.signatures_max_age = max_age_setting(os.environ.get("FORZA_HUB_SIGNATURES_MAX_DAYS"))
+    except ValueError:
+        ap.error("FORZA_HUB_SIGNATURES_MAX_DAYS must be a whole number of days from 1 to 365 (or off, for tests)")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     signal.signal(signal.SIGTERM, lambda *a: _stop.__setitem__(0, True))
     version = scanner_version(args.clamscan)
-    log.info("hub: worker started (%s)", version)
+    if args.signatures_max_age is None:
+        log.warning("hub: FORZA_HUB_SIGNATURES_MAX_DAYS=off: the signatures' age is not checked (for tests only)")
+        log.info("hub: worker started (%s; the signatures' age is not checked)", version)
+    else:
+        log.info("hub: worker started (%s; daily signatures at most %d days old)", version,
+                 args.signatures_max_age // DAY)
     while not _stop[0]:
         try:
             once(args, version)

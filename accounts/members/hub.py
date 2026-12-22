@@ -638,7 +638,8 @@ def upkeep(now=None):
     orphans = remove_orphans()
     waiting = HubItem.objects.filter(state=HubItem.QUEUED, updated__lt=now - timedelta(days=1)).count()
     if waiting:
-        log.warning("accounts: %d hub upload(s) waited over a day for the scanning worker: is it running?", waiting)
+        log.warning("accounts: %d hub upload(s) waited over a day for the scanning worker: is it running, and "
+                    "does its log say the ClamAV signatures are too old?", waiting)
     return {"collected": collect(force=True), "drafts_deleted": drafts, "uploads_reset": reset, "waiting": waiting,
             "orphans_deleted": orphans}
 
