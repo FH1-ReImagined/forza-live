@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import zipfile
 from pathlib import Path
 from unittest import mock
@@ -31,7 +32,7 @@ from members.tests.test_links import SEED_B, SEED_C, XUID_B, body
 REPO = Path(settings.BASE_DIR).parent
 sys.path.insert(0, str(REPO / "hub"))
 import hub_worker  # noqa: E402
-from test_hub import EICAR, FAKE_CLAMSCAN, MOD, PACK, make_zip  # noqa: E402
+from test_hub import EICAR, FAKE_CLAMSCAN, MOD, PACK, database, make_zip  # noqa: E402
 
 
 class HubTest(LikesTest):
@@ -43,6 +44,7 @@ class HubTest(LikesTest):
         for d in ("incoming", "checked", "public", "work", "db"):
             (self.dirs / d).mkdir()
         (self.dirs / "db" / "test.ndb").write_text("x\n")  # the stand-in reads no signature
+        database(self.dirs / "db" / "daily.cld", version=27000)  # fresh: its header says when it was made
         override = override_settings(HUB=True, HUB_INCOMING=self.dirs / "incoming", HUB_CHECKED=self.dirs / "checked",
                                      HUB_PUBLIC=self.dirs / "public", HUB_DOWNLOADS="https://downloads.example")
         override.enable()
@@ -229,6 +231,7 @@ class Moderation(HubTest):
         page = admin.get("/admin/members/hubitem/%s/change/" % item_id, secure=True)
         self.assertContains(page, "Download the clean zip")
         self.assertEqual(HubItem.objects.get(pk=item_id).state, "review")  # the admin collected the result
+        self.assertContains(page, "ClamAV test, daily 27000 of ")  # the signatures it was scanned with
         f = admin.get("/admin/members/hubitem/%s/file/" % item_id, secure=True)
         self.assertEqual((f.status_code, f["Content-Type"], f["X-Content-Type-Options"]),
                          (200, "application/octet-stream", "nosniff"))
@@ -245,6 +248,28 @@ class Moderation(HubTest):
         self.assertEqual(len(list((self.dirs / "public").iterdir())), 1)
         admin.post("/admin/members/hubitem/", {"action": "take_down", "_selected_action": [item_id]}, secure=True)
         self.assertEqual((HubItem.objects.get(pk=item_id).state, list((self.dirs / "public").iterdir())), ("removed", []))
+
+    def test_each_item_keeps_the_signatures_it_was_scanned_with(self):
+        first = self.upload(make_zip(MOD))
+        self.scan()
+        database(self.dirs / "db" / "daily.cld", version=27001)  # the updater got new signatures
+        second = self.upload(make_zip({"Other/" + k: v for k, v in MOD.items()}), title="Other")
+        self.scan()
+        scanners = dict(HubItem.objects.values_list("id", "scanner"))
+        self.assertRegex(scanners[first], r"^ClamAV test, daily 27000 of 20\d\d-\d\d-\d\d \d\d:\d\d UTC$")
+        self.assertIn("daily 27001 of", scanners[second])
+        # Old signatures: the upload waits as queued, with no reason that says the file is bad.
+        database(self.dirs / "db" / "daily.cld", time.time() - 10 * 86400, version=26990)
+        third = self.upload(make_zip({"Third/" + k: v for k, v in MOD.items()}), title="Third")
+        self.scan()
+        mine = {m["id"]: (m["state"], m["reason"]) for m in body(self.b.get_json("/api/hub/mine"))["items"]}
+        self.assertEqual(mine[third], ("queued", ""))
+        # An item stored before the signatures were recorded still reads and shows as it was.
+        HubItem.objects.filter(pk=first).update(scanner="ClamAV 1.4.3")
+        operator = User.objects.create(is_staff=True, is_superuser=True, username="OPERATOR")
+        admin = Client(HTTP_HOST=HOST, REMOTE_ADDR="127.0.0.1")
+        admin.force_login(operator)
+        self.assertContains(admin.get("/admin/members/hubitem/%s/change/" % first, secure=True), "ClamAV 1.4.3")
 
     def test_a_tampered_clean_zip_is_not_published(self):
         item_id = self.upload(make_zip(MOD))

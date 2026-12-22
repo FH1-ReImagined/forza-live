@@ -25,6 +25,7 @@ import stat
 import struct
 import sys
 import tempfile
+import time
 import unittest
 import zipfile
 from unittest import mock
@@ -585,12 +586,26 @@ sys.exit(0)
 '''
 
 
+def database(path, built=None, version=27000, seconds=True):
+    """A ClamAV database's 512-byte header, as freshclam's daily.cld starts (the stand-in for
+    clamscan reads nothing else). built: seconds since 1970 (now when None); seconds=False leaves
+    out the header's last field, as older databases do, so only the written date is there."""
+    built = int(time.time()) if built is None else int(built)
+    head = "ClamAV-VDB:%s:%d:2073567:90:%s:dsig:builder" % (
+        time.strftime("%d %b %Y %H-%M +0000", time.gmtime(built)), version, "0" * 32)
+    if seconds:
+        head += ":%d" % built
+    Path(path).write_bytes(head.encode().ljust(512) + b"\0" * 64)
+
+
 class Worker(Base):
     def setUp(self):
         super().setUp()
         for d in ("incoming", "checked", "work", "db"):
             (self.root / d).mkdir()
         (self.root / "db" / "test.ndb").write_text("Eicar-Signature:0:*:45494341522d5354414e44415244\n")
+        database(self.root / "db" / "daily.cld")
+        hub_worker._waiting.update(why=None, at=0.0)
         fake = self.root / "clamscan"
         fake.write_text(FAKE_CLAMSCAN.replace("#!/usr/bin/env python3", "#!" + sys.executable))
         fake.chmod(0o755)
@@ -635,10 +650,11 @@ class Worker(Base):
 
     def test_a_scanner_that_fails_is_an_error_not_a_pass(self):
         (self.root / "db" / "test.ndb").unlink()
+        (self.root / "db" / "daily.cld").unlink()
         self.job("DDDDDDDDDDDD", make_zip(MOD))
         self.assertEqual(self.run_once(), 0)  # no signatures yet: the job waits
         self.assertFalse((self.root / "checked" / "DDDDDDDDDDDD.json").exists())
-        (self.root / "db" / "test.ndb").write_text("x")
+        database(self.root / "db" / "daily.cld")
         self.args.clamscan = self.args.clamscan + "-fails"
         (self.root / "clamscan-fails").write_text("#!/bin/sh\necho 'LibClamAV Error: broken' >&2\nexit 2\n")
         (self.root / "clamscan-fails").chmod(0o755)
@@ -649,6 +665,75 @@ class Worker(Base):
         self.job("EEEEEEEEEEEE", make_zip(MOD))
         self.run_once()
         self.assertEqual(self.result("EEEEEEEEEEEE")["error"], True)
+
+    def test_the_signatures_are_read_from_the_database_header(self):
+        built = 1766304720  # 2025-12-21 08:12 UTC
+        db = self.root / "db"
+        database(db / "daily.cld", built, 27500)
+        self.assertEqual(hub_worker.database_header(db / "daily.cld"), (27500, built))
+        database(db / "main.cvd", built - 86400 * 400, 62, seconds=False)   # only the written date
+        self.assertEqual(hub_worker.database_header(db / "main.cvd"), (62, built - 86400 * 400))
+        for junk in (b"", b"ClamAV-VDB:" + b" " * 501, b"MZ" + b"\0" * 600, b"ClamAV-VDB:x:9" * 50):
+            (db / "bytecode.cvd").write_bytes(junk)
+            self.assertIsNone(hub_worker.database_header(db / "bytecode.cvd"), junk[:20])
+        info = hub_worker.signature_info(db)    # the newest dated one; test.ndb has no date
+        self.assertEqual(info, {"name": "daily", "version": 27500, "built": built})
+        self.assertEqual(hub_worker.scanner_text("ClamAV 1.4.3", info), "ClamAV 1.4.3, daily 27500 of 2025-12-21 08:12 UTC")
+        self.assertLessEqual(len(hub_worker.scanner_text("C" * 60, dict(info, name="x" * 12, version=10 ** 10 - 1))), 80)
+
+    def test_old_signatures_scan_nothing_until_they_are_fresh(self):
+        now = time.time()
+        database(self.root / "db" / "daily.cld", now - 4 * 86400, 27000)   # the default is 3 days
+        self.job("QQQQQQQQQQQQ", make_zip(MOD))
+        with self.assertLogs("hub-worker", "WARNING") as logged:
+            self.assertEqual(self.run_once(), 0)
+        self.assertIn("daily 27000 of", logged.output[0])
+        self.assertIn("older than 3 days", logged.output[0])
+        self.assertFalse((self.root / "checked" / "QQQQQQQQQQQQ.json").exists())   # it waits, not refused
+        with self.assertNoLogs("hub-worker", "WARNING"):    # said once, not at every poll
+            self.assertEqual(self.run_once(), 0)
+        hub_worker._waiting["at"] -= hub_worker.LOG_AGAIN   # an hour later: said again
+        with self.assertLogs("hub-worker", "WARNING"):
+            self.run_once()
+        self.args.signatures_max_age = 5 * 86400            # FORZA_HUB_SIGNATURES_MAX_DAYS=5
+        self.assertEqual(self.run_once(), 1)
+        del self.args.signatures_max_age
+        self.job("RRRRRRRRRRRR", make_zip(MOD))
+        self.assertEqual(self.run_once(), 0)
+        database(self.root / "db" / "daily.cld", now - 3600, 27001)         # the updater got new ones
+        with self.assertLogs("hub-worker", "INFO") as logged:
+            self.assertEqual(self.run_once(), 1)
+        self.assertIn("usable again", logged.output[0])
+        self.assertEqual(self.result("RRRRRRRRRRRR")["scanner"],
+                         "ClamAV test, daily 27001 of %s" % time.strftime("%Y-%m-%d %H:%M UTC", time.gmtime(now - 3600)))
+        self.assertIn("daily 27000 of", self.result("QQQQQQQQQQQQ")["scanner"])   # each keeps its own
+
+    def test_signatures_with_no_date_or_a_date_ahead_scan_nothing(self):
+        (self.root / "db" / "daily.cld").unlink()   # only test.ndb: no date
+        self.job("SSSSSSSSSSSS", make_zip(MOD))
+        self.assertEqual(self.run_once(), 0)
+        database(self.root / "db" / "daily.cld", time.time() + 3 * 86400)
+        self.assertEqual(self.run_once(), 0)
+        self.assertFalse((self.root / "checked" / "SSSSSSSSSSSS.json").exists())
+        (self.root / "db" / "daily.cld").unlink()
+        self.args.signatures_max_age = None          # "off": tests with signatures of their own
+        self.assertEqual(self.run_once(), 1)
+        self.assertEqual(self.result("SSSSSSSSSSSS")["scanner"], "ClamAV test, signatures not dated")
+
+    def test_the_max_days_setting(self):
+        day = 86400
+        for text, want in ((None, 3 * day), ("", 3 * day), (" 7 ", 7 * day), ("365", 365 * day), ("off", None),
+                           ("OFF", None)):
+            self.assertEqual(hub_worker.max_age_setting(text), want, text)
+        for text in ("0", "-1", "366", "1.5", "3d", "never", "٣"):
+            with self.assertRaises(ValueError, msg=text):
+                hub_worker.max_age_setting(text)
+        with mock.patch.dict(os.environ, {"FORZA_HUB_SIGNATURES_MAX_DAYS": "0"}), \
+                mock.patch.object(sys, "argv", ["hub_worker.py", "--once", "--clamav-db", str(self.root / "db")]), \
+                mock.patch.object(hub_worker, "once") as once, mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit):     # the worker does not start: 0 never turns it off
+                hub_worker.main()
+            once.assert_not_called()
 
     def test_a_job_that_crashes_the_checker_does_not_stop_the_queue(self):
         self.job("LLLLLLLLLLLL", make_zip(MOD))

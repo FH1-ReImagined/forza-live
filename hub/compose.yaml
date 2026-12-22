@@ -52,6 +52,8 @@ services:
     group_add: ["10001"]   # reads the accounts service's uploads (incoming is 2750, group 10001)
     environment:
       FORZA_HUB_MAX_MB: "512"
+      # The oldest signatures it scans with, in days (README.md): older ones, and the uploads wait.
+      FORZA_HUB_SIGNATURES_MAX_DAYS: "3"
     command: ["--incoming", "/incoming", "--checked", "/checked", "--work", "/work", "--clamav-db", "/clamav-db"]
     pids_limit: 64
     mem_limit: 2g

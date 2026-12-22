@@ -2,7 +2,9 @@
 # The hub's scanning worker image with the real ClamAV, run the way compose.yaml runs it (no
 # network, a read-only root, no capabilities, its own user), on test uploads: a good mod, a good
 # texture pack, one with the EICAR test string and one with a zip slip. The signature is made
-# here for the EICAR test string, so nothing is downloaded but the image's packages.
+# here for the EICAR test string, so nothing is downloaded but the image's packages. It has no
+# date (only ClamAV's own databases have one), so the worker first leaves the uploads waiting,
+# then scans them with FORZA_HUB_SIGNATURES_MAX_DAYS=off.
 #   hub/test_image.sh            (docker, or podman when there is no docker)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -31,10 +33,17 @@ PY
 chmod -R a+rwX "$WORK"
 USERNS=() Z=""
 if [ "$(basename "$ENGINE")" = podman ]; then USERNS=(--userns=keep-id:uid=10002,gid=10002) Z=",Z"; fi
-"$ENGINE" run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${USERNS[@]}" \
-    --user 10002:10002 --tmpfs /tmp:size=64m --pids-limit 64 \
-    -v "$WORK/incoming:/incoming:ro$Z" -v "$WORK/checked:/checked${Z/,/:}" -v "$WORK/work:/work${Z/,/:}" \
-    -v "$WORK/db:/clamav-db:ro$Z" "$IMAGE" --once
+scan() {
+    "$ENGINE" run --rm --network none --read-only --cap-drop ALL --security-opt no-new-privileges "${USERNS[@]}" \
+        --user 10002:10002 --tmpfs /tmp:size=64m --pids-limit 64 "$@" \
+        -v "$WORK/incoming:/incoming:ro$Z" -v "$WORK/checked:/checked${Z/,/:}" -v "$WORK/work:/work${Z/,/:}" \
+        -v "$WORK/db:/clamav-db:ro$Z" "$IMAGE" --once
+}
+scan
+if [ -n "$(ls -A "$WORK/checked")" ]; then
+    echo "the worker scanned with signatures that have no date:" >&2; ls -l "$WORK/checked" >&2; exit 1
+fi
+scan -e FORZA_HUB_SIGNATURES_MAX_DAYS=off
 python3 -I - "$WORK" <<'PY'
 import json, sys
 from pathlib import Path
@@ -45,6 +54,7 @@ bad = [k for k, ok in want.items() if r.get(k, {}).get("ok") is not ok]
 assert r["VIRUSAAAAAAA"].get("infected", "").startswith("Test.EICAR"), r["VIRUSAAAAAAA"]
 assert (c / "GOODMODAAAAA.zip").is_file() and not (c / "VIRUSAAAAAAA.zip").exists()
 assert r["GOODMODAAAAA"]["scanner"].startswith("ClamAV"), r["GOODMODAAAAA"]
+assert r["GOODMODAAAAA"]["scanner"].endswith(", signatures not dated"), r["GOODMODAAAAA"]
 if bad:
     sys.exit("unexpected results: %s" % {k: r.get(k) for k in bad})
 print("image test passed: %s" % r["GOODMODAAAAA"]["scanner"])

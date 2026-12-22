@@ -96,7 +96,17 @@ The accounts service's side (the routes, the admin, the settings) is in
 4. **The scan.** ClamAV (`clamscan`) scans the decompressed files with the signatures the
    updater keeps fresh. A finding refuses the upload and names the signature to its uploader.
    A scan that fails, or no signatures yet, never passes an upload: the jobs wait for
-   signatures, and a failed scan says "send it again later". An upload that crashes the
+   signatures, and a failed scan says "send it again later". **The signatures' age:** before
+   each upload the worker reads the header of ClamAV's own databases (`.cvd`, `.cld`) in the
+   signature folder, which says each one's version and when ClamAV made it (no network, no
+   ClamAV needed). The newest of them (in practice `daily`) must be at most
+   `FORZA_HUB_SIGNATURES_MAX_DAYS` days old (3 by default), against the worker's clock in UTC.
+   Older signatures, signatures with no date (only files without that header) or a date over a
+   day ahead of the clock: nothing is scanned, the uploads wait as `queued` (the uploader sees
+   no refusal), and the worker logs why once, then once an hour while it lasts, and once when
+   the signatures are usable again. It looks every 5 seconds, so the uploads go on by
+   themselves once the updater has fresh ones. The result's `scanner` (on the item's page in the
+   admin) is the engine and that database: `ClamAV 1.4.3, daily 27500 of 2026-12-21 08:12 UTC`. An upload that crashes the
    checker is refused, and one that stops it twice (killed for its memory, say) is refused the
    third time, so no upload can stop the queue. The zip's own list of files is measured before
    it is read (at most 20,000 entries, and their names), so it cannot exhaust the memory.
@@ -224,6 +234,17 @@ sees only `public`.
 
 5. On the website, add "Mods and Textures" to the navbar next to Leaderboards and take the
    `noindex` off `mods.html` (website, `README.md`).
+
+**The worker's settings** (`hub-scanner` in `compose.yaml`):
+
+| Variable | Default | |
+|----------|---------|-|
+| `FORZA_HUB_MAX_MB` | 512 | the biggest upload, as the accounts service's own |
+| `FORZA_HUB_SIGNATURES_MAX_DAYS` | 3 | the oldest signatures it scans with, in whole days from 1 to 365. Unset or empty: 3. `off`: no age check, only for tests with signatures of their own (`test_image.sh`); never on a server. Any other value (0 too) stops the worker at its start with a line that says so |
+
+ClamAV publishes new `daily` signatures most days and the updater looks 12 times a day, so 3
+days covers a mirror or an updater that is down over a weekend. When the uploads wait for that reason, look at the
+updater's log first (`hub-signatures`).
 
 `nightly` also deletes files in the three folders that no item needs any more (an upload deleted
 while the worker had it, a public copy no live item is served from).
