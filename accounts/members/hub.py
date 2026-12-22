@@ -291,8 +291,11 @@ def hub_upload(request, item_id: str):
     key = "a:%d" % user.pk
     if not limits.take(request, "hub_file", key=key):
         seconds = limits.wait(request, "hub_file", key=key)
-        response = api.create_response(request, {"error": "too many upload attempts: try again %s"
-                                                 % limits.in_words(seconds)}, status=429)
+        if seconds:
+            response = api.create_response(request, {"error": "too many upload attempts: try again %s"
+                                                     % limits.in_words(seconds)}, status=429)
+        else:  # not over the budget: allauth found its counts locked, or one ran out since
+            response = api.create_response(request, {"error": "busy right now: try again in a moment"}, status=503)
         response["Retry-After"] = str(max(1, seconds))
         return response
     link = usable_link(user)
