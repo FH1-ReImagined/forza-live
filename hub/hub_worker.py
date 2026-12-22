@@ -26,11 +26,13 @@ result, written last (so a result is always whole):
 upload is not judged and can be sent again.
 
 "scanner" is the engine and the signatures the upload was scanned with: "ClamAV 1.4.3, daily
-27500 of 2026-12-21 08:12 UTC" (the newest dated database in the folder, from its header).
-Nothing is scanned while the signatures are missing, have no date, or are older than
+27500 of 2026-12-21 08:12 UTC" (the daily database, daily.cvd or daily.cld, from its header).
+Nothing is scanned while there are no signatures, no daily database whose header can be read
+(a fresh main or bytecode does not stand in for it), or a daily older than
 FORZA_HUB_SIGNATURES_MAX_DAYS (3 by default): the jobs wait, and are done once the updater has
-fresh signatures. "off" there checks no age (only for tests with signatures of their own); any
-other value but a whole number of days from 1 to 365 stops the worker at its start.
+fresh signatures. "off" there checks no age and needs no daily (only for tests with signatures
+of their own); any other value but a whole number of days from 1 to 365 stops the worker at its
+start.
 
   python3 -I hub_worker.py [--incoming /incoming] [--checked /checked] [--work /work]
                            [--clamav-db /clamav-db] [--clamscan clamscan] [--once]
@@ -202,12 +204,11 @@ def attempt(job, args, scanner):
 
 
 SIGNATURES = (".cvd", ".cld", ".cud", ".ndb", ".hdb", ".hsb", ".ldb", ".yar", ".yara")
-DATED = (".cvd", ".cld", ".cud")   # ClamAV's own databases: a header with their version and date
+DAILY = ("daily.cvd", "daily.cld")  # as freshclam writes it: the header has its version and date
 DAY = 86400
 MAX_DAYS_DEFAULT = 3               # FORZA_HUB_SIGNATURES_MAX_DAYS
 AHEAD_SLACK = DAY                  # a date further ahead of this clock than this is not believed
 LOG_AGAIN = 3600                   # while the uploads wait, the reason is logged again this often
-NAME_RE = re.compile(r"[a-z0-9_-]{1,12}")
 
 
 def signatures_ready(folder):
@@ -261,17 +262,15 @@ def database_header(path):
 
 
 def signature_info(folder):
-    """The newest dated database in the folder (in practice daily): {"name", "version", "built"},
-    or None when there is none."""
+    """The daily database (daily.cvd or daily.cld; the newer when both are there):
+    {"name": "daily", "version", "built"}, or None when neither has a header that can be read.
+    The age is daily's alone: main and bytecode change rarely, and a fresh one of them says
+    nothing about daily."""
     best = None
-    try:
-        entries = [p for p in Path(folder).iterdir() if p.suffix in DATED]
-    except OSError:
-        return None
-    for p in entries:
-        head = database_header(p)
-        if head and (best is None or head[1] > best["built"]):
-            best = {"name": p.stem if NAME_RE.fullmatch(p.stem) else "signatures", "version": head[0], "built": head[1]}
+    for name in DAILY:
+        head = database_header(Path(folder) / name)
+        if head and (best is None or (head[1], head[0]) > (best["built"], best["version"])):
+            best = {"name": "daily", "version": head[0], "built": head[1]}
     return best
 
 
@@ -280,29 +279,29 @@ def utc(seconds):
 
 
 def signatures(folder, max_age, now=None):
-    """(why, info): why the uploads must wait now (None when they may be scanned), and the newest
-    dated database (signature_info). max_age None checks no age."""
+    """(why, info): why the uploads must wait now (None when they may be scanned), and the daily
+    database (signature_info). max_age None checks no age."""
     if not signatures_ready(folder):
         return "no ClamAV signatures in %s yet" % folder, None
     info = signature_info(folder)
     if max_age is None:
         return None, info
     if info is None:
-        return "the ClamAV signatures in %s have no date (no .cvd or .cld database)" % folder, None
+        return "no daily ClamAV database (daily.cvd or daily.cld) with a header that can be read in %s" % folder, None
     now = time.time() if now is None else now
     shown = "%s %d of %s" % (info["name"], info["version"], utc(info["built"]))
     if now - info["built"] > max_age:
-        return ("the newest ClamAV signatures (%s) are older than %d days: is the updater (hub-signatures) "
+        return ("the daily ClamAV signatures (%s) are older than %d days: is the updater (hub-signatures) "
                 "getting updates?" % (shown, max_age // DAY)), info
     if info["built"] - now > AHEAD_SLACK:
-        return "the newest ClamAV signatures (%s) are dated ahead of this clock: is the clock right?" % shown, info
+        return "the daily ClamAV signatures (%s) are dated ahead of this clock: is the clock right?" % shown, info
     return None, info
 
 
 def scanner_text(engine, info):
     """The result's "scanner": the engine and the signatures (at most 80 characters)."""
     if info is None:
-        return "%s, signatures not dated" % engine[:50]
+        return "%s, no daily database read" % engine[:50]
     return "%s, %s %d of %s" % (engine[:30], info["name"], info["version"], utc(info["built"]))
 
 
@@ -325,8 +324,9 @@ def note_waiting(why):
 
 def once(args, version):
     """Every job without a result, oldest first. The number done. Nothing is done while the
-    signatures are missing, have no date or are too old (signatures()): the jobs wait, and the
-    signatures are looked at again before each job. `version` is the engine's."""
+    signatures are missing, there is no readable daily database, or it is too old (signatures()):
+    the jobs wait, and the signatures are looked at again before each job. `version` is the
+    engine's."""
     incoming, checked = Path(args.incoming), Path(args.checked)
     max_age = getattr(args, "signatures_max_age", MAX_DAYS_DEFAULT * DAY)
     why, _ = signatures(args.clamav_db, max_age)
@@ -374,8 +374,10 @@ def main():
     version = scanner_version(args.clamscan)
     if args.signatures_max_age is None:
         log.warning("hub: FORZA_HUB_SIGNATURES_MAX_DAYS=off: the signatures' age is not checked (for tests only)")
-    log.info("hub: worker started (%s; signatures at most %s days old)", version,
-             "any" if args.signatures_max_age is None else args.signatures_max_age // DAY)
+        log.info("hub: worker started (%s; the signatures' age is not checked)", version)
+    else:
+        log.info("hub: worker started (%s; daily signatures at most %d days old)", version,
+                 args.signatures_max_age // DAY)
     while not _stop[0]:
         try:
             once(args, version)

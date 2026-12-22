@@ -57,9 +57,10 @@ service's upload route):
   images.
 - Every `mod.toml` and `pack.toml` is UTF-8 TOML of at most 64 KB, and the four fields the
   launcher shows have no markup, no character reference and no hidden character.
-- ClamAV found nothing, with the signatures the updater fetches, at most 3 days old
-  (`FORZA_HUB_SIGNATURES_MAX_DAYS`, by default) when the scan started. With missing, undated or
-  older signatures the worker scans nothing: the uploads wait as `queued`.
+- ClamAV found nothing, with the signatures the updater fetches, whose `daily` database was at
+  most 3 days old (`FORZA_HUB_SIGNATURES_MAX_DAYS`, by default) when the scan started. With no
+  signatures, no readable `daily`, or an older one, the worker scans nothing: the uploads wait as
+  `queued`.
 - The clean zip holds only the checked files, in one folder named after the item; approval checks
   its SHA-256 again before it copies it.
 

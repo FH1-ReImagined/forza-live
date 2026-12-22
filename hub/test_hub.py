@@ -586,13 +586,15 @@ sys.exit(0)
 '''
 
 
-def database(path, built=None, version=27000, seconds=True):
+def database(path, built=None, version=27000, seconds=True, zone=0):
     """A ClamAV database's 512-byte header, as freshclam's daily.cld starts (the stand-in for
     clamscan reads nothing else). built: seconds since 1970 (now when None); seconds=False leaves
-    out the header's last field, as older databases do, so only the written date is there."""
+    out the header's last field, as older databases do, so only the written date is there, in the
+    time zone `zone` (minutes east of UTC: -240 writes "-0400")."""
     built = int(time.time()) if built is None else int(built)
-    head = "ClamAV-VDB:%s:%d:2073567:90:%s:dsig:builder" % (
-        time.strftime("%d %b %Y %H-%M +0000", time.gmtime(built)), version, "0" * 32)
+    written = time.strftime("%d %b %Y %H-%M", time.gmtime(built + zone * 60)) + " %s%02d%02d" % (
+        "-" if zone < 0 else "+", abs(zone) // 60, abs(zone) % 60)
+    head = "ClamAV-VDB:%s:%d:2073567:90:%s:dsig:builder" % (written, version, "0" * 32)
     if seconds:
         head += ":%d" % built
     Path(path).write_bytes(head.encode().ljust(512) + b"\0" * 64)
@@ -673,13 +675,62 @@ class Worker(Base):
         self.assertEqual(hub_worker.database_header(db / "daily.cld"), (27500, built))
         database(db / "main.cvd", built - 86400 * 400, 62, seconds=False)   # only the written date
         self.assertEqual(hub_worker.database_header(db / "main.cvd"), (62, built - 86400 * 400))
+        database(db / "main.cvd", built, 62, seconds=False, zone=-240)       # "21 Dec 2025 04-12 -0400"
+        self.assertIn(b":21 Dec 2025 04-12 -0400:62:", (db / "main.cvd").read_bytes())
+        self.assertEqual(hub_worker.database_header(db / "main.cvd"), (62, built))   # 08:12 UTC
         for junk in (b"", b"ClamAV-VDB:" + b" " * 501, b"MZ" + b"\0" * 600, b"ClamAV-VDB:x:9" * 50):
             (db / "bytecode.cvd").write_bytes(junk)
             self.assertIsNone(hub_worker.database_header(db / "bytecode.cvd"), junk[:20])
-        info = hub_worker.signature_info(db)    # the newest dated one; test.ndb has no date
+        info = hub_worker.signature_info(db)    # daily's; main and test.ndb are not looked at
         self.assertEqual(info, {"name": "daily", "version": 27500, "built": built})
         self.assertEqual(hub_worker.scanner_text("ClamAV 1.4.3", info), "ClamAV 1.4.3, daily 27500 of 2025-12-21 08:12 UTC")
-        self.assertLessEqual(len(hub_worker.scanner_text("C" * 60, dict(info, name="x" * 12, version=10 ** 10 - 1))), 80)
+        self.assertLessEqual(len(hub_worker.scanner_text("C" * 60, dict(info, version=10 ** 10 - 1))), 80)
+        # daily.cvd and daily.cld both there (an update between the two forms): the newer one.
+        database(db / "daily.cvd", built + 3600, 27501)
+        self.assertEqual(hub_worker.signature_info(db)["version"], 27501)
+        database(db / "daily.cvd", built - 3600, 27499)
+        self.assertEqual(hub_worker.signature_info(db)["version"], 27500)
+        (db / "daily.cld").write_bytes(b"MZ" + b"\0" * 600)   # the .cld unreadable: the .cvd
+        self.assertEqual(hub_worker.signature_info(db)["version"], 27499)
+
+    def test_only_daily_dates_the_signatures(self):
+        now = time.time()
+        db = self.root / "db"
+        database(db / "main.cvd", now - 3600, 63)                # main and bytecode built today
+        database(db / "bytecode.cvd", now - 3600, 335)
+        database(db / "daily.cld", now - 4 * 86400, 27000)       # daily stale
+        self.job("TTTTTTTTTTTT", make_zip(MOD))
+        with self.assertLogs("hub-worker", "WARNING") as logged:
+            self.assertEqual(self.run_once(), 0)
+        self.assertIn("daily 27000 of", logged.output[0])
+        (db / "daily.cld").unlink()                              # no daily at all
+        with self.assertLogs("hub-worker", "WARNING") as logged:
+            self.assertEqual(self.run_once(), 0)
+        self.assertIn("no daily ClamAV database", logged.output[0])
+        (db / "daily.cld").write_bytes(b"ClamAV-VDB:garbage".ljust(512))   # one that cannot be read
+        self.assertEqual(self.run_once(), 0)
+        self.assertFalse((self.root / "checked" / "TTTTTTTTTTTT.json").exists())
+        database(db / "daily.cld", now - 60, 27002)
+        self.assertEqual(self.run_once(), 1)
+        self.assertIn("daily 27002 of", self.result("TTTTTTTTTTTT")["scanner"])
+
+    def test_the_signatures_are_looked_at_again_before_each_job(self):
+        # The signatures go old while the first job is scanned: the second waits.
+        database(self.root / "old.cld", time.time() - 10 * 86400, 26000)
+        stale = self.root / "clamscan-then-stale"
+        stale.write_text('#!/bin/sh\ncp "%s" "%s"\nexec "%s" "$@"\n'
+                         % (self.root / "old.cld", self.root / "db" / "daily.cld", self.args.clamscan))
+        stale.chmod(0o755)
+        self.args.clamscan = str(stale)
+        self.job("UUUUUUUUUUUU", make_zip(MOD))
+        self.job("VVVVVVVVVVVV", make_zip(MOD))
+        t = time.time()
+        os.utime(self.root / "incoming" / "UUUUUUUUUUUU.json", (t - 60, t - 60))   # the older job first
+        os.utime(self.root / "incoming" / "VVVVVVVVVVVV.json", (t, t))
+        self.assertEqual(self.run_once(), 1)
+        self.assertTrue(self.result("UUUUUUUUUUUU")["ok"])
+        self.assertFalse((self.root / "checked" / "VVVVVVVVVVVV.json").exists())
+        self.assertFalse((self.root / "work" / "VVVVVVVVVVVV.attempts").exists())
 
     def test_old_signatures_scan_nothing_until_they_are_fresh(self):
         now = time.time()
@@ -718,7 +769,7 @@ class Worker(Base):
         (self.root / "db" / "daily.cld").unlink()
         self.args.signatures_max_age = None          # "off": tests with signatures of their own
         self.assertEqual(self.run_once(), 1)
-        self.assertEqual(self.result("SSSSSSSSSSSS")["scanner"], "ClamAV test, signatures not dated")
+        self.assertEqual(self.result("SSSSSSSSSSSS")["scanner"], "ClamAV test, no daily database read")
 
     def test_the_max_days_setting(self):
         day = 86400

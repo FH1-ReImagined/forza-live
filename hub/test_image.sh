@@ -2,9 +2,9 @@
 # The hub's scanning worker image with the real ClamAV, run the way compose.yaml runs it (no
 # network, a read-only root, no capabilities, its own user), on test uploads: a good mod, a good
 # texture pack, one with the EICAR test string and one with a zip slip. The signature is made
-# here for the EICAR test string, so nothing is downloaded but the image's packages. It has no
-# date (only ClamAV's own databases have one), so the worker first leaves the uploads waiting,
-# then scans them with FORZA_HUB_SIGNATURES_MAX_DAYS=off.
+# here for the EICAR test string, so nothing is downloaded but the image's packages. There is no
+# daily database (daily.cvd or daily.cld), so the worker first leaves the uploads waiting, then
+# scans them with FORZA_HUB_SIGNATURES_MAX_DAYS=off.
 #   hub/test_image.sh            (docker, or podman when there is no docker)
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
@@ -54,7 +54,7 @@ bad = [k for k, ok in want.items() if r.get(k, {}).get("ok") is not ok]
 assert r["VIRUSAAAAAAA"].get("infected", "").startswith("Test.EICAR"), r["VIRUSAAAAAAA"]
 assert (c / "GOODMODAAAAA.zip").is_file() and not (c / "VIRUSAAAAAAA.zip").exists()
 assert r["GOODMODAAAAA"]["scanner"].startswith("ClamAV"), r["GOODMODAAAAA"]
-assert r["GOODMODAAAAA"]["scanner"].endswith(", signatures not dated"), r["GOODMODAAAAA"]
+assert r["GOODMODAAAAA"]["scanner"].endswith(", no daily database read"), r["GOODMODAAAAA"]
 if bad:
     sys.exit("unexpected results: %s" % {k: r.get(k) for k in bad})
 print("image test passed: %s" % r["GOODMODAAAAA"]["scanner"])
