@@ -9,7 +9,8 @@ Signed in, with the account linked to its game (members.likes.usable_link), like
   POST /api/hub/items                     {"kind", "title", "description", "version", "own_work": true}
                                           -> a draft and where to send its file
   PUT  /api/hub/items/<id>/file           the .zip itself (Content-Type application/zip, a
-                                          Content-Length; no JSON): streamed to the incoming folder
+                                          Content-Length; no JSON): streamed to the incoming folder;
+                                          10 attempts a day per account, counted before the body
   GET  /api/hub/mine                      the key's items, in every state, with why
   POST /api/hub/items/<id>/delete         {}: takes it down (a sign-in in the past 10 minutes)
   POST /api/hub/reports                   {"item", "reason", "note"}: one report per key and item
@@ -53,7 +54,7 @@ from django.utils import timezone
 from ninja.security import django_auth
 from pydantic import Field
 
-from members import game, items, links
+from members import game, items, limits, links
 from members.api import EmptyIn, ErrorOut, Strict, api, recently_signed_in
 from members.game import Refused
 from members.models import AuditEvent, HubItem, HubReport, Like
@@ -281,11 +282,19 @@ def hub_new(request, body: NewIn):
 
 @api.put("/hub/items/{item_id}/file", response={200: UploadedOut, 400: ErrorOut, 403: ErrorOut, 404: ErrorOut,
                                                 409: ErrorOut, 411: ErrorOut, 413: ErrorOut, 415: ErrorOut,
-                                                503: ErrorOut}, auth=django_auth)
+                                                429: ErrorOut, 503: ErrorOut}, auth=django_auth)
 def hub_upload(request, item_id: str):
     on()
     from members.likes import usable_link
     user = request.auth
+    # Every attempt counts, before anything else and before the body is read (#96).
+    key = "a:%d" % user.pk
+    if not limits.take(request, "hub_file", key=key):
+        seconds = limits.wait(request, "hub_file", key=key)
+        response = api.create_response(request, {"error": "too many upload attempts: try again %s"
+                                                 % limits.in_words(seconds)}, status=429)
+        response["Retry-After"] = str(max(1, seconds))
+        return response
     link = usable_link(user)
     if request.content_type not in ("application/zip", "application/x-zip-compressed", "application/octet-stream"):
         return 415, {"error": "send a .zip file"}

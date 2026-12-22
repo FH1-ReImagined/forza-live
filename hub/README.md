@@ -43,7 +43,10 @@ The accounts service's side (the routes, the admin, the settings) is in
    draft: kind, title, description, version, and a tick for "this is my own work". There are
    limits: 5 a day per account and 20 per address, 3 waiting per key, 100 waiting in all, and
    the hub's disk quota.
-2. **The upload.** `PUT /api/hub/items/<id>/file`, with the zip as the body. The service streams
+2. **The upload.** `PUT /api/hub/items/<id>/file`, with the zip as the body. An account has 10
+   attempts a day (`hub_file` in the rate limits): each one counts before the service reads any
+   of the body, also when it is refused later, and over them the answer is 429 with when to try
+   again, the body unread. The service streams
    it to `incoming/<id>.zip` without parsing it or holding it whole. It checks the size (at most
    `FORZA_HUB_MAX_MB`, 512) and that the file starts like a zip, and keeps its SHA-256. Then it
    writes the job `incoming/<id>.json`.
