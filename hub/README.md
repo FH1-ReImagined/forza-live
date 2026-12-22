@@ -26,6 +26,7 @@ browser --GET--> TLS proxy --> hub-downloads (nginx, another host name, attachme
 |------|------|
 | `hub_check.py` | the checks of a zip: allow-list, zip slip, zip bombs, sizes and counts, the launcher's rules; and the clean zip (`repack`) |
 | `hub_worker.py` | the worker: jobs in, ClamAV, clean zips and results out |
+| `reviewing.md` | the maintainer's checklist before approving an item: the load test, content, refusals |
 | `test_hub.py` | their tests (a stand-in for clamscan; `FORZA_GAME_REPO=<game repo>` also adds the clean zips with the launcher's own Add mod and Add pack) |
 | `test_image.sh` | the image with the real ClamAV, run as compose runs it (no network, read-only), on test uploads |
 | `Dockerfile`, `freshclam.conf` | the image of the worker and of its signature updater |
@@ -110,8 +111,8 @@ The accounts service's side (the routes, the admin, the settings) is in
    on the hub (the same SHA-256 as another item): nobody can take over, or take down, someone
    else's download by uploading it again. A clean one waits for a maintainer
    (state `review`), who downloads the clean zip from the admin (an attachment), looks at it,
-   and approves it. The approval copies it, checking its SHA-256 again, to
-   `public/<sha256>/<folder>.zip`.
+   loads a mod in the game, and approves it ([the reviewer's checklist](reviewing.md)). The
+   approval copies it, checking its SHA-256 again, to `public/<sha256>/<folder>.zip`.
 7. **The download.** The download host serves `/<sha256>/<folder>.zip` from the public volume,
    read-only, as `Content-Disposition: attachment` with `X-Content-Type-Options: nosniff`, a CSP
    of `default-src 'none'; sandbox`, no folder listing and no links followed. The website shows
@@ -228,7 +229,8 @@ sees only `public`.
 while the worker had it, a public copy no live item is served from).
 
 The hub's admin is the accounts service's (`/admin/`, Hub items): approve, hide, show again,
-refuse and take down. The same steps from the command line: `python manage.py hub list`,
+refuse and take down. What to check before approving, and what to write when refusing:
+[`reviewing.md`](reviewing.md). The same steps from the command line: `python manage.py hub list`,
 `approve <id>`, and so on.
 
 ## Testing

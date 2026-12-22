@@ -240,9 +240,10 @@ Deleting an account takes its items down.
 manifest, both SHA-256s, the scanner). On an item's page, **Download the clean zip** (an
 attachment, only from `FORZA_ADMIN_ALLOW`). The actions:
 - **Approve:** copies the clean zip to `FORZA_HUB_PUBLIC/<sha256>/<folder>.zip`, checking its
-  SHA-256 first.
+  SHA-256 first. Before it, the checklist in [`hub/reviewing.md`](../hub/reviewing.md).
 - **Hide** and **Show again:** delete or restore the public copy.
-- **Refuse:** the uploader sees "a maintainer did not approve it".
+- **Refuse:** the uploader sees "a maintainer did not approve it" (`hub refuse <id> --why "..."`
+  on the command line gives the reason instead).
 - **Take down:** deletes the files and the likes; the record stays.
 
 Hub reports are read-only. The same from the command line:
