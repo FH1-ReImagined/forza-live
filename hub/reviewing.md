@@ -30,7 +30,7 @@ For each item in **Hub items**:
    other games' or paid content.
 9. **Decide.** Approve (**Approve: publish on the download host** in the actions); or refuse with
    a [specific reason](#refusing-an-item); or leave it in review and ask the other maintainers
-   (a mod that changes how cars perform, anything you are unsure of).
+   (anything you are unsure of).
 
 Never: go online with the review copy, run a file from an upload, or approve an item whose clean
 zip you have not loaded or looked at.
@@ -101,8 +101,8 @@ update):
 | `.dds`, `.jpg`, `.tga`, `.xds` (`ui/textures/`, the map in `ui/new map/`, `dynamicpost/colourgradingmaps/`, car textures) | read by the game itself, not through the texture pack path. The game's own files (its archives, loose files and the title update; DLC not checked) hold no `.png`: a mod's `.png` is added, and nothing asks for it | an offensive picture; a crash on a damaged file | short, and look at them |
 | `audio/`, `tracks/colorado/` `.fsb`, `.fev`, `.soundscape`, `.xml` | sound banks and their settings | silence, noise, a crash | short, and listen |
 | `camera/*.ini`, `controllerffb.ini`, `controllerrumble.xml` | cameras, force feedback, rumble | an unusable camera or wheel; a crash | short |
-| `physics/` (`PhysicsSettings.ini`, `PI.xml`, `surfaceTypes.xml`, `CollObjects.xml`, `SecondaryTypes.xml`; Title Update 4 has its own `surfacetypes.xml`), `gametunablesettings/` (`GameTunableSettings.ini`, `AIRacing.xml`, `Fame.xml`, `OnlineFame.xml`, `OnlinePrizeTombola.xml`, `WristbandLevels.xml`, `PostRaceOptions/`) | how every car drives and grips, its PI, the opponents, fame, rewards and wristbands | every car drives differently, and those results rank as stock; changed rewards and progress in the save | full; ask before approving |
-| `db/gamedb.slt` (SQLite) | cars, parts, prices, the career's data | cars and parts that drive differently and go into the save; a career that does not load; results that rank against the stock game | full; ask before approving |
+| `physics/` (`PhysicsSettings.ini`, `PI.xml`, `surfaceTypes.xml`, `CollObjects.xml`, `SecondaryTypes.xml`; Title Update 4 has its own `surfacetypes.xml`), `gametunablesettings/` (`GameTunableSettings.ini`, `AIRacing.xml`, `Fame.xml`, `OnlineFame.xml`, `OnlinePrizeTombola.xml`, `WristbandLevels.xml`, `PostRaceOptions/`) | how every car drives and grips, its PI, the opponents, fame, rewards and wristbands | every car drives differently, and those results rank as stock; changed rewards and progress in the save | full |
+| `db/gamedb.slt` (SQLite) | cars, parts, prices, the career's data | cars and parts that drive differently and go into the save; a career that does not load; results that rank against the stock game | full |
 | `cars/<car>/`, `cars/shared/`, `cars/driver/`, `wheels/` `.carbin`, `.xds`, `.tga`, `.gr2`, `.skinbin`, `.fmbin`, `.xpr`, `.bgf`, `.bsg`, `.fbf`, `.txt` | car models, materials, damage, the driver, animations | a crash when the car loads (garage, autoshow, a race with it in the field); an offensive model; for other players, a placeholder car | full |
 | `livery/vinyls/`, `livery/decals/` `.carbin` | the Paint Shop's vinyls and decals | an offensive shape; the Paint Shop does not open | full |
 | `gamemodes/`, `aiopenworld/` `.xml`, `.owt` | events, their rules and rewards, the routes of the computer's drivers | an event that cannot be finished, changed rewards, opponents that do not drive | full |
@@ -128,8 +128,10 @@ Online, nothing checks a player's mods ([`docs/modding.md`](https://github.com/F
   ([ForzaHorizon1-ReImagined#929](https://github.com/FH1-ReImagined/ForzaHorizon1-ReImagined/pull/929),
   open) names only the launcher's own drag tires, and `scores.UNRANKED_MODS`
   (`forza_live/competition/scores.py`) holds only `drag-tires` and the `<unreadable>` marker. So
-  every result driven with a hub mod ranks as a stock one. Leave a mod that changes how cars
-  perform in review and ask the other maintainers.
+  every result driven with a hub mod ranks as a stock one. A mod that changes how cars perform is
+  listed all the same, after the full load test. Its description must say plainly that it changes
+  how cars drive; if it does not, refuse it with that reason ([refusing an item](#refusing-an-item))
+  and the uploader can add it and upload again.
 
 ## The review copy
 
