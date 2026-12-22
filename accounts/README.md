@@ -237,7 +237,8 @@ count, or three reports from such keys, hide a live item (its public copy is del
 Deleting an account takes its items down.
 
 **The admin's Hub items:** the uploads in every state, with the worker's findings (files, the
-manifest, both SHA-256s, the scanner). On an item's page, **Download the clean zip** (an
+manifest, both SHA-256s, the scanner: the ClamAV engine and the version and date of the
+signatures it was scanned with). On an item's page, **Download the clean zip** (an
 attachment, only from `FORZA_ADMIN_ALLOW`). The actions:
 - **Approve:** copies the clean zip to `FORZA_HUB_PUBLIC/<sha256>/<folder>.zip`, checking its
   SHA-256 first. Before it, the checklist in [`hub/reviewing.md`](../hub/reviewing.md).
