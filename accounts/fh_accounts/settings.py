@@ -243,7 +243,10 @@ ACCOUNT_RATE_LIMITS = {
     "like": "120/h/key,500/d/key",     # likes given or taken back
     "item_delete": "20/d/key",         # photos and designs deleted from the account page
     # The hub (members.hub). "key" is the account.
-    "hub_upload": "5/d/key,20/d/ip",   # new mods and packs
+    "hub_upload": "5/d/key,20/d/ip",   # new mods and packs (drafts)
+    # Their files: every PUT of a file that passes the sign-in, counted before its body is read,
+    # also the ones refused later (two attempts for each of the day's 5 drafts).
+    "hub_file": "10/d/key",
     "hub_report": "20/d/key",          # reports
     # allauth's password and signup forms are not routed (no passwords); closed all the same.
     "login": "20/h/ip",

@@ -21,9 +21,10 @@ from pathlib import Path
 from unittest import mock
 
 from django.conf import settings
+from django.core.handlers.wsgi import LimitedStream
 from django.test import Client, override_settings
 
-from members import hub, likes
+from members import hub, likes, limits
 from members.models import AuditEvent, HubItem, HubReport, Like, User
 from members.tests.support import HOST
 from members.tests.test_likes import XUID_C, LikesTest
@@ -219,6 +220,72 @@ class TheUpload(HubTest):
             HubItem.objects.create(id="QUEUEDAAAAAA", kind="mod", state="queued", owner="X", title="t",
                                    created=HubItem.objects.first().created, updated=HubItem.objects.first().created)
             self.assertEqual(self.new(c).status_code, 503)
+
+    def test_upload_attempts_have_a_budget_per_account(self):
+        clock = FakeTime()
+        t0 = clock.now
+        hour = 3600
+        with mock.patch.object(limits._impl, "time", clock):
+            item_id = body(self.new())["id"]
+            unlinked, _ = self.signed_in(uid="999", ip="203.0.113.99")
+            self.assertEqual(self.put(item_id, make_zip(MOD), browser=unlinked).status_code, 403)  # its own budget
+            # Every attempt that passes the sign-in counts, also the ones refused later: one an hour.
+            attempts = ([lambda: self.put(item_id, b"PK\x03\x04x", content_type="text/html")] * 4
+                        + [lambda: self.put(item_id, b"MZ\x90\x00" + b"\x00" * 100)] * 4
+                        + [lambda: self.put("AAAAAAAAAAAA", make_zip(MOD))])
+            for i, attempt in enumerate(attempts):
+                clock.now = t0 + i * hour
+                self.assertIn(attempt().status_code, (404, 415))
+            self.assertEqual(self.put(item_id, make_zip(MOD), token=False).status_code, 403)  # no sign-in: not counted
+            clock.now = t0 + 9 * hour
+            self.assertEqual(self.put(item_id, make_zip(MOD)).status_code, 200)              # the 10th
+            second = body(self.new())["id"]
+            clock.now = t0 + 9 * hour + 1800
+            with mock.patch.object(LimitedStream, "read", side_effect=AssertionError("the body was read")), \
+                    mock.patch.object(LimitedStream, "readline", side_effect=AssertionError("the body was read")):
+                r = self.put(second, make_zip(MOD))
+            # Free again when the oldest of the 10 (at t0) runs out: 24 h - 9.5 h.
+            self.assertEqual((r.status_code, body(r)), (429, {"error": "too many upload attempts: try again in 15 hours"}))
+            self.assertEqual(r["Retry-After"], str(24 * hour - 9 * hour - 1800))
+            self.assertEqual(HubItem.objects.get(pk=second).state, "draft")   # untouched, nothing written
+            self.assertFalse((self.dirs / "incoming" / (second + ".part")).exists())
+            c, _ = self.linked("333", SEED_C, XUID_C)                         # another account's budget
+            self.assertEqual(self.put(body(self.new(c))["id"], make_zip(MOD), browser=c).status_code, 200)
+            # The first attempt runs out: exactly one place is free. Had the refusal counted, the
+            # 10 in the last 24 hours would still fill the budget.
+            clock.now = t0 + 24 * hour + 1
+            self.assertEqual(self.put(second, make_zip(MOD)).status_code, 200)
+            third = body(self.new())["id"]
+            r = self.put(third, make_zip(MOD))
+            self.assertEqual((r.status_code, body(r)["error"], r["Retry-After"]),
+                             (429, "too many upload attempts: try again in 60 minutes", str(hour - 1)))  # t0 + 1 h runs out
+
+    def test_a_refusal_that_is_not_over_the_budget_says_try_again_in_a_moment(self):
+        # take() also says no when allauth cannot get its cache lock, or the count ran out since.
+        item_id = body(self.new())["id"]
+        with mock.patch.object(limits, "take", return_value=False), \
+                mock.patch.object(LimitedStream, "read", side_effect=AssertionError("the body was read")):
+            r = self.put(item_id, make_zip(MOD))
+        self.assertEqual((r.status_code, body(r), r["Retry-After"]), (503, {"error": "busy right now: try again in a moment"}, "1"))
+        self.assertEqual(HubItem.objects.get(pk=item_id).state, "draft")
+
+    def test_when_to_try_again_in_words(self):
+        self.assertEqual([limits.in_words(s) for s in (0, 1, 60, 61, 3599, 3600, 3601, 86400)],
+                         ["in 1 minute", "in 1 minute", "in 1 minute", "in 2 minutes", "in 60 minutes", "in 1 hour",
+                          "in 2 hours", "in 24 hours"])
+
+
+class FakeTime:
+    """allauth's rate limits' clock (time.time), moved by hand; the rest is the real time module's."""
+
+    def __init__(self):
+        self.now = float(int(time.time()))  # whole seconds: the waits below are exact
+
+    def time(self):
+        return self.now
+
+    def __getattr__(self, name):
+        return getattr(time, name)
 
 
 class Moderation(HubTest):
