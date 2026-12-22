@@ -90,14 +90,20 @@ services:
     image: nginxinc/nginx-unprivileged:stable-alpine   # pin it by digest when deploying
     pids_limit: 64
     mem_limit: 256m
+    environment:
+      # The TLS proxy's address or network (README.md, "Running it"); unset: none is trusted.
+      FORZA_HUB_DOWNLOADS_PROXY: "${FORZA_HUB_DOWNLOADS_PROXY:-}"
+      FORZA_HUB_DOWNLOADS_REAL_IP_HEADER: "${FORZA_HUB_DOWNLOADS_REAL_IP_HEADER:-X-Forwarded-For}"
     tmpfs:
       - /tmp:size=16m
+      - /etc/nginx/real-ip:size=64k,mode=1777
     ports:
       - "127.0.0.1:8090:8080"   # the TLS proxy's side only; change to the proxy's network
     volumes:
       - public:/srv/hub:ro
       - ./downloads.nginx.conf:/etc/nginx/conf.d/default.conf:ro
       - ./downloads.http.conf:/etc/nginx/conf.d/00-limits.conf:ro
+      - ./downloads-real-ip.sh:/docker-entrypoint.d/15-forza-real-ip.sh:ro
 
 volumes:
   incoming: {name: forza-hub-incoming}

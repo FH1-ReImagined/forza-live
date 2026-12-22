@@ -11,9 +11,11 @@ The rules, on top of the launcher's own (launcher/forza_launcher/mods.py and tex
 Add mod... and Add pack..., which a downloaded file must pass):
 - A zip of stored or deflated entries only: no encryption, no other compression, no links, no
   device or other special files, at most `max_entries` entries and `max_unpacked` bytes once
-  unpacked, no entry over `max_file`, no entry that unpacks to more than `max_ratio` times its
-  compressed size (zip bombs). The sizes the zip states are not believed: every byte is counted
-  as it is decompressed, and the zip is refused at the first byte over a limit.
+  unpacked, no entry over `max_file`, no entry over `ratio_floor` that unpacks to more than
+  `max_ratio` times its compressed size, and no zip that unpacks to more than `max_total_ratio`
+  times its own size in all, above `total_ratio_floor` (zip bombs). The sizes the zip states are
+  not believed: every byte is counted as it is decompressed, and the zip is refused at the first
+  byte over a limit.
 - Names: relative, "/"-separated, printable ASCII without :*?"<>| or "\\", no "." or ".."
   part, no empty part, no part named like a Windows device (CON, NUL, COM1.txt...), at most 255
   bytes, unique without regard to case.
@@ -121,7 +123,18 @@ class Limits:
     max_unpacked: int = 4 << 30
     max_file: int = 1 << 30
     max_ratio: int = 100          # an entry that unpacks to more than this times its packed size
-    ratio_floor: int = 1 << 20    # entries smaller than this unpacked are not judged by ratio
+    # Entries up to this unpacked are not judged by their own ratio (the whole zip's cap below
+    # still counts them): a flat or smooth texture from Make HD pack, a BC1 or BC7 DDS with its
+    # mips, packs 100 to 700 times (4096x4096 BC7: 22 MB), an uncompressed 4096x4096 RGBA8 DDS
+    # with mips is 90 MB.
+    ratio_floor: int = 128 << 20
+    # The whole zip: at most max(total_ratio_floor, max_total_ratio x its size) unpacked. Honest
+    # uploads unpack to 1-1.5 times their size (textures, binary game files) and about 6 (text).
+    # Flat textures pack hundreds of times; they are judged here: a pack of only flat 4096x4096
+    # BC7 textures from Make HD pack (22 MB each) is refused at the 24th, and one with 3% or more
+    # of its bytes in detailed textures passes (up to the 4 GB cap).
+    max_total_ratio: int = 50
+    total_ratio_floor: int = 512 << 20
 
 
 @dataclass
@@ -182,10 +195,11 @@ def sniff(head):
     return None
 
 
-def read_entry(z, info, limits, budget, out):
+def read_entry(z, info, limits, budget, out, whole=None):
     """Decompresses an entry into the open file `out`, counting every byte: Refused at the first
-    byte over the file's limit, the ratio or what is left of the whole budget ([bytes left]).
-    The entry's first HEAD bytes, and its size."""
+    byte over the file's limit, the ratio, what is left of the whole budget ([bytes left]) or of
+    the whole zip's expansion (`whole`, [bytes left, the cap]). The entry's first HEAD bytes, and its
+    size."""
     if info.compress_type not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
         refuse('"%s" uses a compression the launcher cannot unpack: repack it as a normal zip'
                % _shown(info.filename))
@@ -206,6 +220,9 @@ def read_entry(z, info, limits, budget, out):
                     refuse("it unpacks to more than %d MB" % (limits.max_unpacked >> 20))
                 if n > ratio_cap:
                     refuse('"%s" unpacks to far more than its packed size (a zip bomb?)' % _shown(info.filename))
+                if whole is not None and n > whole[0]:
+                    refuse("in all, it unpacks to more than %d MB, far more than its size: split it into smaller "
+                           "packs or mods" % (whole[1] >> 20))
                 if len(head) < HEAD:
                     head += chunk[:HEAD - len(head)]
                 out.write(chunk)
@@ -213,6 +230,8 @@ def read_entry(z, info, limits, budget, out):
             struct.error) as e:
         refuse('"%s" could not be read (%s)' % (_shown(info.filename), type(e).__name__))
     budget[0] -= n
+    if whole is not None:
+        whole[0] -= n
     return head, n
 
 
@@ -561,6 +580,8 @@ def check(path, kind, work, limits=None):
     if kind not in KINDS:
         return Checked(False, "unknown kind")
     try:
+        cap = max(limits.total_ratio_floor, os.path.getsize(path) * limits.max_total_ratio)
+        whole = [cap, cap]   # bytes left, the cap
         z, found = entries(path, limits)
         with z:
             root = root_of([n for n, _ in found], kind)
@@ -580,7 +601,7 @@ def check(path, kind, work, limits=None):
                 rel = launcher_spelling(rel, kind)
                 disk = os.path.join(work, str(len(files)))
                 with open(disk, "xb") as out:
-                    head, size = read_entry(z, info, limits, budget, out)
+                    head, size = read_entry(z, info, limits, budget, out, whole)
                 what = sniff(head[:64])
                 if what:
                     refuse('"%s" is %s, which is not allowed' % (_shown(rel), what))

@@ -117,6 +117,8 @@ jobs:
         run: python -m unittest discover -s hub -p 'test_*.py' -v
       - name: The worker's image, with the real ClamAV and no network
         run: hub/test_image.sh
+      - name: The download host's per-visitor limit, with and without a trusted proxy
+        run: hub/test_downloads.sh
 
   # The launcher runs this server on players' Windows PCs ("This PC" online): saves must work there
   # too (Windows' fsync needs a writable handle, which the Linux jobs cannot catch).
