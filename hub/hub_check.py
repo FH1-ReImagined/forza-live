@@ -17,7 +17,8 @@ Add mod... and Add pack..., which a downloaded file must pass):
   not believed: every byte is counted as it is decompressed, and the zip is refused at the first
   byte over a limit.
 - Names: relative, "/"-separated, printable ASCII without :*?"<>| or "\\", no "." or ".."
-  part, no empty part, at most 255 bytes, unique without regard to case.
+  part, no empty part, no part named like a Windows device (CON, NUL, COM1.txt...), at most 255
+  bytes, unique without regard to case.
 - The layout the launcher finds: the files at the zip's top or in its one folder.
 - An allow-list of what may be in it, by kind:
   - mod: mod.toml (optional), read-me and licence files (.txt, .md) beside it, and media/ with
@@ -27,8 +28,13 @@ Add mod... and Add pack..., which a downloaded file must pass):
     reads them (texture_header), pack.toml (optional) and .txt, .md and .toml files.
 - No nested archive, executable or script, by name (REFUSED_TYPES) and by what the file starts
   with (MAGIC): a renamed .exe is refused like an .exe.
-- mod.toml and pack.toml: UTF-8 TOML of at most 64 KiB; name, version, author and description
-  are kept as text (cut to their lengths), nothing else.
+- Every mod.toml and pack.toml, of either kind and in any folder (the launcher may read one that
+  is not the kind's own), at most MAX_MANIFESTS of them: UTF-8 TOML of at most 64 KiB, with no
+  markup (MARKUP, in each field and in the launcher's summary line), no character reference and
+  no hidden character (hidden_character) in name, version, author or description. The four of
+  the manifest the launcher shows are kept as text (clean_text), nothing else.
+- A mod's media/ and mod.toml, and a pack's pack.toml, are spelt in lower case in the clean zip,
+  as the launcher looks for them.
 
 The worker then scans the files with ClamAV and writes a new zip of only these files (repack):
 fixed times, no comments, no extra fields, no permissions, in one folder named for the item.
@@ -86,6 +92,29 @@ MAGIC = (
     (b"<?php", "a script"),
 )
 BAD_CHARS = set(':*?"<>|\\')
+# Windows' device names: a file or folder named one of these (with any extension, "nul.dds")
+# cannot be made on Windows, or opens the device instead, so the launcher could not add it there.
+RESERVED = frozenset(["con", "prn", "aux", "nul", "conin$", "conout$"]
+                     + ["com%d" % i for i in range(10)] + ["lpt%d" % i for i in range(10)])
+# The four fields of a manifest the launcher shows.
+MANIFEST_SHOWN = ("name", "version", "author", "description")
+MANIFEST_NAMES = ("mod.toml", "pack.toml")
+MAX_MANIFESTS = 16               # mod.toml and pack.toml files in one upload, in any folder
+# The start of a tag, a comment or a declaration: a < and, after any spacing (Qt skips it, a
+# line break and wide spaces too), a letter, /, ! or ?.
+MARKUP = re.compile(r"<\s*[A-Za-z/!?]")
+# A character reference, which brings back any character once the text is read as markup.
+REFERENCE = "&#"
+# Zero-width joiners are kept between two visible characters that are not ASCII (emoji
+# sequences, Persian and Indic words), and refused elsewhere: in Latin text they only hide a
+# difference.
+JOINERS = {"\u200c": "a zero-width non-joiner", "\u200d": "a zero-width joiner"}
+HIDDEN = ("Cc", "Cf", "Cs", "Co", "Zl", "Zp")
+
+
+def reserved(part):
+    """Whether a file or folder name is one of Windows' device names."""
+    return part.split(".", 1)[0].rstrip(" ").lower() in RESERVED
 
 
 @dataclass
@@ -147,6 +176,8 @@ def check_name(name):
         refuse('"%s" leaves its folder or has an empty part' % _shown(name))
     if any(p != p.strip() or p.endswith(".") for p in parts):
         refuse('"%s" has a part that ends in a space or a dot' % _shown(name))
+    if any(reserved(p) for p in parts):
+        refuse('"%s" has a part with a name Windows keeps for itself (CON, NUL, AUX, COM1...)' % _shown(name))
     return trimmed
 
 
@@ -335,6 +366,20 @@ def allowed(rel, kind):
             'files only' % _shown(rel))
 
 
+def launcher_spelling(rel, kind):
+    """`rel` with the names the launcher looks for spelt as it looks for them (on Linux it finds
+    only "media/", "mod.toml" and "pack.toml" in lower case): a mod's Media/ and MOD.TOML, and a
+    pack's Pack.toml, written in lower case in the clean zip."""
+    low = rel.lower()
+    if kind == MOD:
+        if low.startswith("media/"):
+            return "media/" + rel[len("media/"):]
+        return low if low == "mod.toml" else rel
+    if low.rsplit("/", 1)[-1] == "pack.toml":
+        return rel[:-len("pack.toml")] + "pack.toml"
+    return rel
+
+
 # ---- The game's texture reader (the launcher's texture_packs.read_texture_header) ----
 
 _DDS_FOURCC = {b"DXT1": "BC1", b"DXT2": "BC2", b"DXT3": "BC2", b"DXT4": "BC3", b"DXT5": "BC3",
@@ -414,23 +459,116 @@ def texture_header(head, size):
 FIELDS = {"name": 60, "version": 20, "author": 40, "description": 1000}
 
 
+def _visible_non_ascii(c):
+    return ord(c) > 0x7F and unicodedata.category(c)[0] not in "CZ"
+
+
+def joined(text, i):
+    """Whether text[i], a zero-width joiner or non-joiner, sits between two visible non-ASCII
+    characters (where it is kept)."""
+    return 0 < i < len(text) - 1 and _visible_non_ascii(text[i - 1]) and _visible_non_ascii(text[i + 1])
+
+
 def clean_text(value, limit):
+    """The website's copy of a manifest field: format, private-use and other hidden characters
+    out (joiners kept where hidden_character lets them through), other spacing made one space,
+    empty lines out, cut to `limit`."""
     if isinstance(value, bool) or not isinstance(value, (str, int, float)):
         return ""
-    text = "".join(c for c in str(value) if unicodedata.category(c) not in ("Cf", "Cs", "Co"))
-    text = "".join(c if c.isprintable() or c == "\n" else " " for c in text)
+    text = str(value)
+    text = "".join(c for i, c in enumerate(text)
+                   if (c in JOINERS and joined(text, i)) or unicodedata.category(c) not in ("Cf", "Cs", "Co"))
+    text = "".join(c if c.isprintable() or c == "\n" or c in JOINERS else " " for c in text)
     lines = [" ".join(line.split()) for line in text.splitlines()]
     return "\n".join(line for line in lines if line).strip()[:limit]
 
 
+def hidden_character(value, lines):
+    """The first control, format, private-use or line-separator character in `value`, else
+    None. Joiners between two visible non-ASCII characters pass; with `lines` (a description),
+    so do a line break (\\n or \\r\\n) and a tab."""
+    for i, c in enumerate(value):
+        if lines and (c in "\n\t" or (c == "\r" and value[i + 1:i + 2] == "\n")):
+            continue
+        if c in JOINERS and joined(value, i):
+            continue
+        if unicodedata.category(c) in HIDDEN:
+            return c
+    return None
+
+
+def described(c):
+    """A character the check refuses, in words."""
+    if c == "\t":
+        return "a tab"
+    if c in JOINERS:
+        return JOINERS[c]
+    name = unicodedata.name(c, "")
+    if name:
+        return "the character " + name.lower()
+    return "a private-use character" if unicodedata.category(c) == "Co" else "a control character"
+
+
+def summary_line(info, folder="folder"):
+    """The line the launcher shows for a mod or pack with this manifest: name (else its folder),
+    version and "by author", joined with spaces. It must stay the same as the launcher's
+    Mod.summary() (launcher/forza_launcher/mods.py) and Pack.summary() (texture_packs.py), which
+    test_hub checks when FORZA_GAME_REPO is set."""
+    def text(key):
+        value = info.get(key)
+        return str(value).strip() if isinstance(value, (str, int, float)) else ""
+    bits = [text("name") or folder]
+    if text("version"):
+        bits.append(text("version"))
+    if text("author"):
+        bits.append("by " + text("author"))
+    return " ".join(bits)
+
+
 def manifest(data, name):
+    """The kept text of a mod.toml or pack.toml (`name`: its path in the zip), or Refused when
+    the launcher could not read it, or would show markup or hidden characters from it."""
+    shown = _shown(name)
     if len(data) > MANIFEST_MAX:
-        refuse("%s is bigger than 64 KB" % name)
+        refuse("%s is bigger than 64 KB" % shown)
     try:
         info = tomllib.loads(data.decode("utf-8-sig"))
     except (UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
-        refuse("%s could not be read (%s)" % (name, _shown(str(e))))
+        refuse("%s could not be read (%s)" % (shown, _shown(str(e))))
+    for key in MANIFEST_SHOWN:
+        value = info.get(key)
+        if not isinstance(value, str):
+            continue
+        if MARKUP.search(value):
+            refuse("%s: its %s looks like markup (a < before a letter, /, ! or ?): write it without the <"
+                   % (shown, key))
+        if REFERENCE in value:
+            refuse("%s: its %s has a character reference (&#...): write the character itself, or leave it out"
+                   % (shown, key))
+        c = hidden_character(value, lines=key == "description")
+        if c is not None:
+            refuse("%s: its %s has %s (U+%04X): take it out" % (shown, key, described(c), ord(c)))
+    if MARKUP.search(summary_line(info)):
+        refuse("%s: its name, version and author, as the launcher shows them on one line, look like markup "
+               "(a < before a letter, /, ! or ?): write them without the <" % shown)
     return {k: clean_text(info.get(k), n) for k, n in FIELDS.items() if clean_text(info.get(k), n)}
+
+
+def launcher_pack_root(rels):
+    """The folder (a prefix of the paths `rels`, "" or ending in "/") the launcher takes as a
+    pack's, as texture_packs.find_root finds it in the item's folder: the first that has
+    pack.toml or a texture at its top, going down while there is exactly one folder."""
+    prefix = ""
+    for _ in range(7):   # find_root looks 8 levels deep from the zip's top, which holds the item's folder
+        here = [r[len(prefix):] for r in rels if r.startswith(prefix)]
+        tops = [r for r in here if "/" not in r]
+        if "pack.toml" in tops or any(FINGERPRINT.fullmatch(t) for t in tops):
+            return prefix
+        below = {r.split("/", 1)[0] for r in here if "/" in r}
+        if len(below) != 1:
+            return prefix
+        prefix += below.pop() + "/"
+    return prefix
 
 
 # ---- The check ----
@@ -447,8 +585,12 @@ def check(path, kind, work, limits=None):
         z, found = entries(path, limits)
         with z:
             root = root_of([n for n, _ in found], kind)
+            own_manifest = "mod.toml" if kind == MOD else "pack.toml"
+            manifests = sum(1 for n, _ in found if n.rsplit("/", 1)[-1].lower() in MANIFEST_NAMES)
+            if manifests > MAX_MANIFESTS:
+                refuse("too many mod.toml/pack.toml files (%d, at most %d)" % (manifests, MAX_MANIFESTS))
             budget = [limits.max_unpacked]
-            files, meta, textures = [], {}, 0
+            files, parsed, textures = [], {}, 0
             for name, info in sorted(found, key=lambda e: e[0]):
                 if not name.startswith(root):
                     refuse('"%s" is outside the %s\'s folder' % (_shown(name), "mod" if kind == MOD else "pack"))
@@ -456,6 +598,7 @@ def check(path, kind, work, limits=None):
                 why = allowed(rel, kind)
                 if why:
                     refuse(why)
+                rel = launcher_spelling(rel, kind)
                 disk = os.path.join(work, str(len(files)))
                 with open(disk, "xb") as out:
                     head, size = read_entry(z, info, limits, budget, out, whole)
@@ -463,9 +606,13 @@ def check(path, kind, work, limits=None):
                 if what:
                     refuse('"%s" is %s, which is not allowed' % (_shown(rel), what))
                 low = rel.lower()
-                if low in ("mod.toml", "pack.toml"):
+                if low.rsplit("/", 1)[-1] in MANIFEST_NAMES:
+                    # Every mod.toml and pack.toml, of either kind and in any folder: the launcher
+                    # may read one that is not this kind's own (Add mod on a pack with media/, a
+                    # pack whose textures sit in a folder). Only the kind's own feeds the listing.
                     with open(disk, "rb") as f:
-                        meta = manifest(f.read(MANIFEST_MAX + 1), rel)
+                        # By its path in the clean zip (launcher_spelling has made its name lower case).
+                        parsed[rel] = manifest(f.read(MANIFEST_MAX + 1), rel)
                 elif suffix(rel) in (".txt", ".md") and size > DOC_MAX and "/" not in rel:
                     refuse('"%s" is bigger than 1 MB' % _shown(rel))
                 if kind == PACK and FINGERPRINT.fullmatch(low.rsplit("/", 1)[-1]):
@@ -481,6 +628,10 @@ def check(path, kind, work, limits=None):
                 refuse("there are no files under media/")
             if kind == PACK and not textures:
                 refuse("there are no textures in it")
+            # The listing's text: the manifest the launcher shows (a pack's in the folder the
+            # launcher's find_root ends in).
+            at = launcher_pack_root([r for r, _, _ in files]) if kind == PACK else ""
+            meta = parsed.get(at + own_manifest, {})
             return Checked(True, files=files, manifest=meta, unpacked=limits.max_unpacked - budget[0],
                            textures=textures)
     except Refused as e:
@@ -512,7 +663,8 @@ def repack(checked, folder, out):
 
 def folder_name(title, fallback):
     """The download's folder (and file) name: the launcher takes it as the mod's or pack's
-    folder. Letters, digits, - and _ only, at most 40, never starting with a dot."""
+    folder. Letters, digits, - and _ only, at most 40, never starting with a dot, never one of
+    Windows' device names."""
     text = unicodedata.normalize("NFKD", title or "").encode("ascii", "ignore").decode()
     text = re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:40].strip("-")
-    return text or fallback
+    return text if text and not reserved(text) else fallback
